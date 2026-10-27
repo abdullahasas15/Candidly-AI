@@ -3618,10 +3618,27 @@ def validate_and_apply_decision(
                 is_valid = False
                 break
 
-    # 8. Follow-up question guardrails (1 question mark, <= 32 words)
+    # 8. Follow-up question guardrails (1 question mark, <= 36 words with graceful formatting)
     if is_valid and action == "follow_up" and question_text:
-        if question_text.count("?") != 1 or count_words(question_text) > 32:
+        w_count = count_words(question_text)
+        if w_count > 42:
             is_valid = False
+        else:
+            if w_count > 36:
+                words = question_text.split()
+                question_text = " ".join(words[:36]).rstrip("?,.;") + "?"
+                if isinstance(decision, dict):
+                    decision["question"] = question_text
+            if question_text.count("?") > 1:
+                parts = [p.strip() for p in question_text.split("?") if p.strip()]
+                if parts:
+                    question_text = ", and ".join(parts) + "?"
+                    if isinstance(decision, dict):
+                        decision["question"] = question_text
+            if not question_text.endswith("?"):
+                question_text += "?"
+                if isinstance(decision, dict):
+                    decision["question"] = question_text
 
     # 9. Ack validation
     if is_valid and ack:

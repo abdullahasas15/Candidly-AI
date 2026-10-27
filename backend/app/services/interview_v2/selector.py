@@ -180,8 +180,8 @@ def validate_selector_output(output: SelectorOutput, input_data: SelectorInput) 
             errors.append("FOLLOW_UP chosen but follow_up_question is missing")
         else:
             word_count = len(output.follow_up_question.split())
-            if word_count > 28:
-                errors.append(f"Follow-up question exceeds 28 words ({word_count} words)")
+            if word_count > 36:
+                errors.append(f"Follow-up question exceeds 36 words ({word_count} words)")
             # Check for repetition of current question text
             cur_text = (input_data.current_question.get("text") or "").lower().strip()
             if cur_text and cur_text in output.follow_up_question.lower():

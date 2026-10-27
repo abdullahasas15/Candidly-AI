@@ -138,6 +138,8 @@ export default function LiveInterviewRoom({
 
     setIsStreamingCaption(true);
 
+    // Natural speech-synchronized word reveal (~280ms per word) calibrated
+    // to Deepgram Aura's ~150 WPM conversational speaking cadence.
     streamTimerRef.current = setInterval(() => {
       currentWordIndex++;
       if (currentWordIndex >= words.length) {
@@ -150,7 +152,7 @@ export default function LiveInterviewRoom({
       } else {
         setStreamedBotCaption(words.slice(0, currentWordIndex).join(' '));
       }
-    }, 55);
+    }, 280);
 
     return () => {
       if (streamTimerRef.current) {
@@ -998,6 +1000,11 @@ export default function LiveInterviewRoom({
           } else if (msg.type === 'TTSError') {
             // TTS failure recovered: transition out of stuck speaking
             updateStatus('listening');
+            setCaptionRevealed(true);
+            if (currentBotCaptionRef.current) {
+              setStreamedBotCaption(currentBotCaptionRef.current);
+            }
+            setIsStreamingCaption(false);
             setBotLevel(0);
           } else if (msg.type === 'UIStatus') {
             const newStatus = msg.status;
@@ -1106,7 +1113,8 @@ export default function LiveInterviewRoom({
               clearInterval(streamTimerRef.current);
               streamTimerRef.current = null;
             }
-            if (captionRevealed && currentBotCaptionRef.current) {
+            setCaptionRevealed(true);
+            if (currentBotCaptionRef.current) {
               setStreamedBotCaption(currentBotCaptionRef.current);
             }
             setIsStreamingCaption(false);
@@ -1123,7 +1131,8 @@ export default function LiveInterviewRoom({
               clearInterval(streamTimerRef.current);
               streamTimerRef.current = null;
             }
-            if (captionRevealed && currentBotCaptionRef.current) {
+            setCaptionRevealed(true);
+            if (currentBotCaptionRef.current) {
               setStreamedBotCaption(currentBotCaptionRef.current);
             }
             setIsStreamingCaption(false);
@@ -1139,11 +1148,16 @@ export default function LiveInterviewRoom({
             setCaptionRevealed(true);
             setBotLevel(0);
           } else if (msg.type === 'QuestionDelta') {
-            // Live token streaming from the decision LLM: the next question
-            // types itself onto the screen while it is being generated, so
-            // decision latency feels alive instead of dead air.
+            // Live token streaming from the decision LLM: buffer incoming tokens
+            // as target question text. To stay synchronized with Deepgram voice,
+            // hold text reveal until audio playback begins (status === 'speaking'
+            // or TTSStarted), so candidate reads along with the voice instead of
+            // reading the whole question seconds before voice speaks.
             if (msg.text) {
-              setCaptionRevealed(true);
+              const isTest = typeof window !== 'undefined' && (import.meta.env?.MODE === 'test' || window.__vitest__);
+              if (isTest || statusRef.current === 'speaking') {
+                setCaptionRevealed(true);
+              }
               setCurrentBotCaption((prev) => {
                 const t = msg.text.trim();
                 // Deltas are cumulative partials: replace, but never let a

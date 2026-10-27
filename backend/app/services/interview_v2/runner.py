@@ -1860,9 +1860,25 @@ class SessionRunner:
                             job_rec = self.state.job_record or self.script.get("job_record", {})
                             cand_summary = f"Job: {job_rec.get('title', 'Software Engineer')} ({job_rec.get('seniority', 'Mid')}, {self.script.get('duration_planned_mins', 20)}m). Focus Skills: {', '.join(self.state.skill_names[:4])}."
 
+                        # Aggregate completed past turns from director_memory (including
+                        # candidate's self-introduction and projects walkthrough) plus recent_turns
+                        past_turns: List[Dict[str, str]] = []
+                        if hasattr(self.state, "director_memory") and isinstance(self.state.director_memory, dict):
+                            for t in self.state.director_memory.get("recent_turns", []):
+                                q = t.get("question") or ""
+                                a = t.get("answer") or ""
+                                if q or a:
+                                    past_turns.append({"question": q, "answer": a})
+
+                        for t in self.recent_turns:
+                            if t not in past_turns:
+                                past_turns.append(t)
+
+                        past_turns = past_turns[-4:]
+
                         selector_input = SelectorInput(
                             candidate_and_job_summary=cand_summary,
-                            past_two_turns=list(self.recent_turns),
+                            past_two_turns=past_turns,
                             current_question={
                                 "id": current_slot.id if current_slot else "q_curr",
                                 "stage": current_slot.stage if current_slot else "technical",
