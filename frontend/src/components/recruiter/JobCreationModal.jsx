@@ -279,6 +279,69 @@ We are looking for an experienced ${levelLabel} DevOps & Site Reliability Engine
   }
 };
 
+const DEFAULT_ROLE_TEMPLATES = [
+  {
+    role_key: 'sde',
+    display_name: 'Software Development Engineer (SDE)',
+    description: 'Design, build, and maintain high-throughput backend microservices, resilient event streaming pipelines, and clean API contracts.',
+    skills: [
+      { key: 'problem_solving', name: 'Data Structures & Algorithms' },
+      { key: 'system_design', name: 'System Design & Scalability' },
+      { key: 'concurrency', name: 'Concurrency & Multithreading' },
+      { key: 'database_storage', name: 'Database & Storage Systems' },
+      { key: 'code_quality', name: 'Code Quality, Testing & CI/CD' },
+    ],
+    default_duration_mins: 30,
+    default_pacing: 'Balanced',
+    default_interviewer_tone: 'Direct, technical, tech-lead caliber; probes for architectural trade-offs; warm but concise.',
+  },
+  {
+    role_key: 'ai_engineer',
+    display_name: 'AI Engineer (LLM & GenAI)',
+    description: 'Architect, evaluate, and deploy generative AI applications, agentic workflows, RAG pipelines, and model serving systems.',
+    skills: [
+      { key: 'llm_architecture', name: 'LLM Foundations & Model Architecture' },
+      { key: 'rag_retrieval', name: 'RAG, Embeddings & Vector Search' },
+      { key: 'agentic_orchestration', name: 'Agentic Workflows & Multi-Step Reasoning' },
+      { key: 'evaluation_guardrails', name: 'AI Safety, Guardrails & Evaluation' },
+      { key: 'performance_optimization', name: 'Inference Latency & Cost Optimization' },
+    ],
+    default_duration_mins: 35,
+    default_pacing: 'Balanced',
+    default_interviewer_tone: 'Rigorous, research-to-production oriented; evaluates real-world model limitations and latency trade-offs.',
+  },
+  {
+    role_key: 'devops',
+    display_name: 'DevOps & Site Reliability Engineer (SRE)',
+    description: 'Design reliable cloud infrastructure, orchestrate containerized workloads, automate deployments, and maintain 99.99% availability.',
+    skills: [
+      { key: 'infrastructure_as_code', name: 'Infrastructure as Code (IaC) & Cloud Architecture' },
+      { key: 'container_orchestration', name: 'Containerization & Kubernetes' },
+      { key: 'observability', name: 'Observability, Telemetry & Incident Response' },
+      { key: 'cicd_automation', name: 'CI/CD Pipelines & Release Engineering' },
+      { key: 'security_compliance', name: 'Cloud Security, Networking & Zero Trust' },
+    ],
+    default_duration_mins: 30,
+    default_pacing: 'Balanced',
+    default_interviewer_tone: 'Calm, production-minded SRE lead; probes for blameless RCA, failover resilience, and disaster recovery.',
+  },
+  {
+    role_key: 'data_engineer',
+    display_name: 'Data Engineer',
+    description: 'Design and operate large-scale data pipelines, streaming architectures, and high-performance analytical data warehouses.',
+    skills: [
+      { key: 'batch_streaming', name: 'Batch & Stream Processing Architecture' },
+      { key: 'data_modeling', name: 'Data Modeling & Warehouse Design' },
+      { key: 'distributed_compute', name: 'Distributed Compute (Spark, Flink, BigQuery)' },
+      { key: 'pipeline_orchestration', name: 'Pipeline Orchestration & Workflow Scheduling' },
+      { key: 'data_governance', name: 'Data Quality, Lineage & Governance' },
+    ],
+    default_duration_mins: 30,
+    default_pacing: 'Balanced',
+    default_interviewer_tone: 'Data-driven, architectural focus; evaluates distributed bottlenecks and schema evolution.',
+  },
+];
+
 export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
   if (!isOpen) return null;
 
@@ -288,8 +351,8 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
   const [createdJob, setCreatedJob] = useState(null);
   const [blueprintApproved, setBlueprintApproved] = useState(false);
 
-  // Role Templates State
-  const [roleTemplates, setRoleTemplates] = useState([]);
+  // Role Templates State — initialized with default calibrated roles so templates render immediately
+  const [roleTemplates, setRoleTemplates] = useState(DEFAULT_ROLE_TEMPLATES);
   const [loadingTemplates, setLoadingTemplates] = useState(false);
   const [hasCustomizedSkills, setHasCustomizedSkills] = useState(false);
   const [pendingTemplateChange, setPendingTemplateChange] = useState(null);
@@ -353,7 +416,9 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
     async function loadTemplates() {
       setLoadingTemplates(true);
       try {
-        const token = localStorage.getItem('candidly-auth-token');
+        const token =
+          localStorage.getItem('candidly-auth-token-recruiter') ||
+          localStorage.getItem('candidly-auth-token');
         const headers = token ? { Authorization: `Bearer ${token}` } : {};
         const res = await fetch('/api/role-templates', { headers });
         if (res.ok) {
@@ -798,7 +863,9 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
         }))
       };
 
-      const token = localStorage.getItem('candidly-auth-token');
+      const token =
+        localStorage.getItem('candidly-auth-token-recruiter') ||
+        localStorage.getItem('candidly-auth-token');
       const headers = {
         'Content-Type': 'application/json',
         ...(token ? { 'Authorization': `Bearer ${token}` } : {})

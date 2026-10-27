@@ -221,20 +221,43 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
       setParsedResumeResult(data);
 
       const parsedStruct = data.parsed_structured_data || {};
+
+      // Normalize skills: ensure skills is ALWAYS an Array<string>
+      let flatSkills = [];
+      if (Array.isArray(parsedStruct.skills)) {
+        flatSkills = parsedStruct.skills;
+      } else if (Array.isArray(parsedStruct.skills_flat)) {
+        flatSkills = parsedStruct.skills_flat;
+      } else if (parsedStruct.skills && typeof parsedStruct.skills === 'object') {
+        flatSkills = Object.values(parsedStruct.skills).flat().filter(Boolean);
+      }
+
+      // Normalize skills_by_category: ensure it's an object with array values
+      let catSkills = {
+        'Languages': [],
+        'Frameworks': [],
+        'Databases': [],
+        'Cloud & DevOps': [],
+        'Tools': []
+      };
+      const rawCat = parsedStruct.skills_by_category || (typeof parsedStruct.skills === 'object' && !Array.isArray(parsedStruct.skills) ? parsedStruct.skills : null);
+      if (rawCat && typeof rawCat === 'object') {
+        catSkills = { ...catSkills, ...rawCat };
+        for (const k of Object.keys(catSkills)) {
+          if (!Array.isArray(catSkills[k])) {
+            catSkills[k] = catSkills[k] ? [String(catSkills[k])] : [];
+          }
+        }
+      }
+
       setStructuredData({
         summary: parsedStruct.summary || '',
-        work_experience: parsedStruct.work_experience || [],
-        education: parsedStruct.education || [],
-        certifications: parsedStruct.certifications || [],
-        projects: parsedStruct.projects || [],
-        skills: parsedStruct.skills || [],
-        skills_by_category: parsedStruct.skills_by_category || {
-          'Languages': [],
-          'Frameworks': [],
-          'Databases': [],
-          'Cloud & DevOps': [],
-          'Tools': []
-        },
+        work_experience: Array.isArray(parsedStruct.work_experience) ? parsedStruct.work_experience : [],
+        education: Array.isArray(parsedStruct.education) ? parsedStruct.education : [],
+        certifications: Array.isArray(parsedStruct.certifications) ? parsedStruct.certifications : [],
+        projects: Array.isArray(parsedStruct.projects) ? parsedStruct.projects : [],
+        skills: flatSkills,
+        skills_by_category: catSkills,
         contact_info: parsedStruct.contact_info || {},
         total_experience_years: parsedStruct.total_experience_years || 0.0
       });
@@ -454,20 +477,31 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
   // -------------------------------------------------------------
   // Categorized Skills Handlers
   // -------------------------------------------------------------
+  const getSkillsList = () => {
+    if (Array.isArray(structuredData.skills)) return structuredData.skills;
+    if (Array.isArray(structuredData.skills_flat)) return structuredData.skills_flat;
+    if (structuredData.skills && typeof structuredData.skills === 'object') {
+      return Object.values(structuredData.skills).flat().filter(Boolean);
+    }
+    return [];
+  };
+
   const handleAddSkill = (skillName) => {
     const trimmed = skillName.trim();
-    if (!trimmed || structuredData.skills.includes(trimmed)) return;
+    const currentList = getSkillsList();
+    if (!trimmed || currentList.includes(trimmed)) return;
     setStructuredData((prev) => ({
       ...prev,
-      skills: [...prev.skills, trimmed]
+      skills: [...currentList, trimmed]
     }));
     setNewSkillInput('');
   };
 
   const handleRemoveSkill = (skillToRemove) => {
+    const currentList = getSkillsList();
     setStructuredData((prev) => ({
       ...prev,
-      skills: prev.skills.filter((s) => s !== skillToRemove)
+      skills: currentList.filter((s) => s !== skillToRemove)
     }));
   };
 
@@ -475,10 +509,13 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
     const trimmed = skillName.trim();
     if (!trimmed) return;
     setStructuredData((prev) => {
-      const currentCatSkills = prev.skills_by_category?.[category] || [];
+      const currentCatSkills = Array.isArray(prev.skills_by_category?.[category])
+        ? prev.skills_by_category[category]
+        : [];
       if (currentCatSkills.includes(trimmed)) return prev;
       const updatedCatSkills = [...currentCatSkills, trimmed];
-      const updatedAll = prev.skills.includes(trimmed) ? prev.skills : [...prev.skills, trimmed];
+      const currentAll = getSkillsList();
+      const updatedAll = currentAll.includes(trimmed) ? currentAll : [...currentAll, trimmed];
       return {
         ...prev,
         skills: updatedAll,
@@ -493,7 +530,9 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
 
   const handleRemoveCategorizedSkill = (category, skillToRemove) => {
     setStructuredData((prev) => {
-      const currentCatSkills = prev.skills_by_category?.[category] || [];
+      const currentCatSkills = Array.isArray(prev.skills_by_category?.[category])
+        ? prev.skills_by_category[category]
+        : [];
       const updatedCatSkills = currentCatSkills.filter((s) => s !== skillToRemove);
       return {
         ...prev,
@@ -663,7 +702,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
       <div className="relative w-full max-w-4xl max-h-[92vh] flex flex-col rounded-3xl bg-[#0A0A0B] border border-white/[0.08] shadow-2xl overflow-hidden">
         
         {/* Top Header */}
-        <div className="px-6 py-4 bg-[#0A0A0B] border-b border-white/[0.08] flex items-center justify-between">
+        <div className="shrink-0 px-6 py-4 bg-[#0A0A0B] border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-teal-500 text-black font-semibold text-white flex items-center justify-center shadow-md">
               <Briefcase className="w-5 h-5" />
@@ -701,7 +740,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
 
         {/* Step Progress Bar */}
         {!submittedSuccessfully && (
-          <div className="flex overflow-x-auto border-b border-white/[0.08] bg-[#0A0A0B] px-6 scrollbar-none">
+          <div className="shrink-0 flex overflow-x-auto border-b border-white/[0.08] bg-[#0A0A0B] px-6 scrollbar-none">
             {stepsList.map((st) => (
               <div
                 key={st.num}
@@ -730,14 +769,14 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
 
         {/* Error Banner */}
         {errorMessage && (
-          <div className="px-6 py-2.5 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-900/50 flex items-center gap-2 text-xs text-rose-700 dark:text-rose-300 font-semibold">
+          <div className="shrink-0 px-6 py-2.5 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-900/50 flex items-center gap-2 text-xs text-rose-700 dark:text-rose-300 font-semibold">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{errorMessage}</span>
           </div>
         )}
 
         {/* Form Body (Scrollable) */}
-        <div className="p-6 overflow-y-auto flex-1 text-xs">
+        <div className="p-6 overflow-y-auto flex-1 min-h-0 text-xs">
           
           {/* ========================================================= */}
           {/* SUCCESS SCREEN */}
@@ -999,72 +1038,74 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
                     </div>
                   </div>
 
-                  {/* Sub-Navigation Tabs */}
-                  <div className="flex flex-wrap gap-1 p-1 rounded-2xl bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => setCareerTab('experience')}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-                        careerTab === 'experience'
-                          ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
-                          : 'text-zinc-400 hover:text-slate-900'
-                      }`}
-                    >
-                      <Briefcase className="w-3.5 h-3.5" />
-                      <span>Experience ({structuredData.work_experience.length})</span>
-                    </button>
+                  {/* Sub-Navigation Tabs (Clean & Sticky) */}
+                  <div className="sticky top-0 z-20 -mx-6 px-6 py-2.5 bg-[#0A0A0B]/95 backdrop-blur-md border-b border-white/[0.08]">
+                    <div className="flex flex-wrap gap-1 p-1 rounded-2xl bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setCareerTab('experience')}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                          careerTab === 'experience'
+                            ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
+                            : 'text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        <Briefcase className="w-3.5 h-3.5" />
+                        <span>Experience ({(structuredData.work_experience || []).length})</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setCareerTab('education')}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-                        careerTab === 'education'
-                          ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
-                          : 'text-zinc-400 hover:text-slate-900'
-                      }`}
-                    >
-                      <GraduationCap className="w-3.5 h-3.5" />
-                      <span>Schooling ({structuredData.education.length})</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setCareerTab('education')}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                          careerTab === 'education'
+                            ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
+                            : 'text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        <GraduationCap className="w-3.5 h-3.5" />
+                        <span>Schooling ({(structuredData.education || []).length})</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setCareerTab('certifications')}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-                        careerTab === 'certifications'
-                          ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
-                          : 'text-zinc-400 hover:text-slate-900'
-                      }`}
-                    >
-                      <Award className="w-3.5 h-3.5" />
-                      <span>Certifications ({structuredData.certifications.length})</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setCareerTab('certifications')}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                          careerTab === 'certifications'
+                            ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
+                            : 'text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        <Award className="w-3.5 h-3.5" />
+                        <span>Certifications ({(structuredData.certifications || []).length})</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setCareerTab('projects')}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-                        careerTab === 'projects'
-                          ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
-                          : 'text-zinc-400 hover:text-slate-900'
-                      }`}
-                    >
-                      <FolderGit2 className="w-3.5 h-3.5" />
-                      <span>Projects ({structuredData.projects.length})</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setCareerTab('projects')}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                          careerTab === 'projects'
+                            ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
+                            : 'text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        <FolderGit2 className="w-3.5 h-3.5" />
+                        <span>Projects ({(structuredData.projects || []).length})</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setCareerTab('skills')}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-                        careerTab === 'skills'
-                          ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
-                          : 'text-zinc-400 hover:text-slate-900'
-                      }`}
-                    >
-                      <Code2 className="w-3.5 h-3.5" />
-                      <span>Categorized Skills ({structuredData.skills.length})</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setCareerTab('skills')}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                          careerTab === 'skills'
+                            ? 'bg-white dark:bg-slate-800 text-teal-400 shadow-sm'
+                            : 'text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        <Code2 className="w-3.5 h-3.5" />
+                        <span>Categorized Skills ({getSkillsList().length})</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* TAB 1: WORK EXPERIENCE */}
@@ -1495,8 +1536,17 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
                         </p>
                       </div>
 
-                      {['Languages', 'Frameworks', 'Databases', 'Cloud & DevOps', 'Tools'].map((cat) => {
-                        const catSkills = structuredData.skills_by_category?.[cat] || [];
+                      {Array.from(new Set([
+                        'Languages',
+                        'Frameworks',
+                        'Databases',
+                        'Cloud & DevOps',
+                        'Tools',
+                        ...Object.keys(structuredData.skills_by_category || {})
+                      ])).map((cat) => {
+                        const catSkills = Array.isArray(structuredData.skills_by_category?.[cat])
+                          ? structuredData.skills_by_category[cat]
+                          : [];
                         return (
                           <div key={cat} className="p-3.5 rounded-2xl bg-[#0A0A0B] border border-white/[0.08] space-y-2">
                             <div className="flex items-center justify-between text-xs font-bold text-zinc-300">
@@ -1551,58 +1601,67 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
                       })}
 
                       {/* General Flat Skills */}
-                      <div className="pt-2 border-t border-white/[0.08] space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="font-bold uppercase tracking-wider text-slate-500 text-[11px]">
-                            All Detected Skills ({structuredData.skills.length})
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={newSkillInput}
-                              onChange={(e) => setNewSkillInput(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  handleAddSkill(newSkillInput);
-                                }
-                              }}
-                              placeholder="Add general skill..."
-                              className="px-2.5 py-1 text-xs rounded-lg border border-white/[0.12] bg-white dark:bg-slate-800 text-white"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleAddSkill(newSkillInput)}
-                              className="px-2 py-1 rounded-lg bg-teal-500 hover:bg-teal-400 text-black font-semibold font-bold text-[11px]"
-                            >
-                              Add
-                            </button>
-                          </div>
-                        </div>
+                      {(() => {
+                        const flatSkillsList = getSkillsList();
+                        return (
+                          <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold uppercase tracking-wider text-slate-500 text-[11px]">
+                                All Detected Skills ({flatSkillsList.length})
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={newSkillInput}
+                                  onChange={(e) => setNewSkillInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleAddSkill(newSkillInput);
+                                    }
+                                  }}
+                                  placeholder="Add general skill..."
+                                  className="px-2.5 py-1 text-xs rounded-lg border border-white/[0.12] bg-white dark:bg-slate-800 text-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddSkill(newSkillInput)}
+                                  className="px-2 py-1 rounded-lg bg-teal-500 hover:bg-teal-400 text-black font-semibold font-bold text-[11px]"
+                                >
+                                  Add
+                                </button>
+                              </div>
+                            </div>
 
-                        <div className="flex flex-wrap gap-1.5 p-3 rounded-2xl bg-[#0A0A0B] border border-white/[0.08]">
-                          {structuredData.skills.map((skill, sIdx) => (
-                            <span
-                              key={sIdx}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-white/[0.12] text-zinc-200 font-semibold text-xs"
-                            >
-                              <span>{skill}</span>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveSkill(skill)}
-                                className="text-slate-400 hover:text-rose-500"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
+                            <div className="flex flex-wrap gap-1.5 p-3 rounded-2xl bg-[#0A0A0B] border border-white/[0.08]">
+                              {flatSkillsList.length === 0 ? (
+                                <span className="text-slate-400 text-xs italic">No skills recorded yet.</span>
+                              ) : (
+                                flatSkillsList.map((skill, sIdx) => (
+                                  <span
+                                    key={sIdx}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-white/[0.12] text-zinc-200 font-semibold text-xs"
+                                  >
+                                    <span>{skill}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveSkill(skill)}
+                                      className="text-slate-400 hover:text-rose-500"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </span>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 
-                  {/* Navigation Buttons for Step 3 */}
-                  <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between">
+                  {/* Navigation Buttons for Step 3 (Clean, Visible & Sticky) */}
+                  <div className="sticky bottom-0 -mx-6 -mb-6 mt-6 px-6 py-3.5 bg-[#0A0A0B]/95 backdrop-blur-md border-t border-white/[0.08] flex items-center justify-between z-20">
                     <button
                       type="button"
                       onClick={() => setCurrentStep(2)}

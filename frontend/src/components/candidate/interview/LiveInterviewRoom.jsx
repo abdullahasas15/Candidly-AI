@@ -92,6 +92,73 @@ export default function LiveInterviewRoom({
   useEffect(() => {
     currentBotCaptionRef.current = currentBotCaption;
   }, [currentBotCaption]);
+
+  // Dynamic Word/Token Streaming for Question Display
+  const [streamedBotCaption, setStreamedBotCaption] = useState(
+    mockState?.currentBotCaption || 'Preparing your interview environment and audio pipeline...'
+  );
+  const [isStreamingCaption, setIsStreamingCaption] = useState(false);
+  const streamTimerRef = useRef(null);
+
+  useEffect(() => {
+    const isTest = typeof window !== 'undefined' && (import.meta.env?.MODE === 'test' || window.__vitest__);
+    const targetText = captionRevealed ? currentBotCaption : '…';
+
+    if (streamTimerRef.current) {
+      clearInterval(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
+
+    if (
+      isTest ||
+      !captionRevealed ||
+      !targetText ||
+      targetText === '…' ||
+      targetText === 'Preparing your interview environment and audio pipeline...'
+    ) {
+      setStreamedBotCaption(targetText);
+      setIsStreamingCaption(false);
+      return;
+    }
+
+    // If current streamed text already equals full target, keep it displayed steadily
+    if (streamedBotCaption === targetText) {
+      setIsStreamingCaption(false);
+      return;
+    }
+
+    const words = targetText.split(' ');
+    let currentWordIndex = 0;
+    if (streamedBotCaption && targetText.startsWith(streamedBotCaption) && streamedBotCaption !== '…') {
+      currentWordIndex = streamedBotCaption.trim().split(' ').length;
+    } else {
+      currentWordIndex = 1;
+      setStreamedBotCaption(words.slice(0, 1).join(' '));
+    }
+
+    setIsStreamingCaption(true);
+
+    streamTimerRef.current = setInterval(() => {
+      currentWordIndex++;
+      if (currentWordIndex >= words.length) {
+        setStreamedBotCaption(targetText);
+        setIsStreamingCaption(false);
+        if (streamTimerRef.current) {
+          clearInterval(streamTimerRef.current);
+          streamTimerRef.current = null;
+        }
+      } else {
+        setStreamedBotCaption(words.slice(0, currentWordIndex).join(' '));
+      }
+    }, 55);
+
+    return () => {
+      if (streamTimerRef.current) {
+        clearInterval(streamTimerRef.current);
+        streamTimerRef.current = null;
+      }
+    };
+  }, [currentBotCaption, captionRevealed]);
   const [previousBotCaption, setPreviousBotCaption] = useState(mockState?.previousBotCaption || '');
   const [candidateLiveTranscript, setCandidateLiveTranscript] = useState(mockState?.candidateLiveTranscript || '');
   const [lastCandidateAnswer, setLastCandidateAnswer] = useState(mockState?.lastCandidateAnswer || '');
@@ -1035,6 +1102,14 @@ export default function LiveInterviewRoom({
               setCurrentBotCaption(msg.text.trim());
             }
           } else if (msg.type === 'TTSDone') {
+            if (streamTimerRef.current) {
+              clearInterval(streamTimerRef.current);
+              streamTimerRef.current = null;
+            }
+            if (captionRevealed && currentBotCaptionRef.current) {
+              setStreamedBotCaption(currentBotCaptionRef.current);
+            }
+            setIsStreamingCaption(false);
             const sid = msg.speech_id || currentSpeechIdRef.current;
             ttsDoneMapRef.current[sid] = true;
             if (audioPipelineRef.current?.markSpeechDone) {
@@ -1044,6 +1119,14 @@ export default function LiveInterviewRoom({
               completePlaybackForSpeech(sid);
             }
           } else if (msg.type === 'TTSCancelled') {
+            if (streamTimerRef.current) {
+              clearInterval(streamTimerRef.current);
+              streamTimerRef.current = null;
+            }
+            if (captionRevealed && currentBotCaptionRef.current) {
+              setStreamedBotCaption(currentBotCaptionRef.current);
+            }
+            setIsStreamingCaption(false);
             const sid = currentSpeechIdRef.current;
             delete ttsDoneMapRef.current[sid];
             delete bufferDrainedMapRef.current[sid];
@@ -1646,13 +1729,16 @@ export default function LiveInterviewRoom({
             </p>
           )}
 
-          {/* Current Bot Caption (Core question displayed legibly) */}
+          {/* Current Bot Caption (Core question displayed with agentic streaming) */}
           <div className="min-h-[70px] flex items-center">
             <p
               data-testid="current-bot-caption"
               className="text-base sm:text-lg lg:text-xl font-normal leading-relaxed text-zinc-100 max-w-[68ch] break-words tracking-normal transition-all duration-300 select-text"
             >
-              {captionRevealed ? currentBotCaption : '…'}
+              {streamedBotCaption}
+              {isStreamingCaption && (
+                <span className="inline-block w-1.5 h-4 ml-1 bg-teal-400 animate-pulse align-middle rounded-sm" />
+              )}
             </p>
           </div>
 
