@@ -1150,16 +1150,18 @@ export default function LiveInterviewRoom({
           } else if (msg.type === 'QuestionDelta') {
             // Live token streaming from the decision LLM: buffer incoming tokens
             // as target question text. To stay synchronized with Deepgram voice,
-            // hold text reveal until audio playback begins (status === 'speaking'
-            // or TTSStarted), so candidate reads along with the voice instead of
-            // reading the whole question seconds before voice speaks.
+            // hold text reveal until question audio playback begins (TTSStarted
+            // for non-ack), so the candidate reads along with the voice instead
+            // of reading the whole question seconds before voice speaks.
             if (msg.text) {
-              const isTest = typeof window !== 'undefined' && (import.meta.env?.MODE === 'test' || window.__vitest__);
-              if (isTest || statusRef.current === 'speaking') {
-                setCaptionRevealed(true);
-              }
+              const t = msg.text.trim();
               setCurrentBotCaption((prev) => {
-                const t = msg.text.trim();
+                if (prev && prev !== t && !t.startsWith(prev) && !prev.startsWith(t)) {
+                  // A new question is beginning to stream: hold reveal until TTSStarted
+                  setCaptionRevealed(false);
+                  setLastCandidateAnswer('');
+                  setCandidateLiveTranscript('');
+                }
                 // Deltas are cumulative partials: replace, but never let a
                 // stale frame shrink a longer finalized caption.
                 if (prev && prev.length > t.length) {
