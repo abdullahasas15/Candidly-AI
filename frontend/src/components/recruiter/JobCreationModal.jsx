@@ -281,6 +281,36 @@ We are looking for an experienced ${levelLabel} DevOps & Site Reliability Engine
 
 const DEFAULT_ROLE_TEMPLATES = [
   {
+    role_key: 'sde_intern',
+    display_name: 'Software Engineering Intern (SDE Intern)',
+    description: 'Internship role for students focusing on core CS fundamentals, data structures, algorithms, clean code, and project deep-dives.',
+    skills: [
+      { key: 'data_structures', name: 'Data Structures & Algorithms' },
+      { key: 'cs_fundamentals', name: 'Core CS & Concurrency Basics' },
+      { key: 'code_quality', name: 'Problem Decomposition & Clean Code' },
+      { key: 'projects_experience', name: 'Academic & Personal Projects Deep-Dive' },
+      { key: 'testing_debugging', name: 'Testing & Debugging Foundations' },
+    ],
+    default_duration_mins: 25,
+    default_pacing: 'Balanced',
+    default_interviewer_tone: 'Supportive, structured, intellectually curious; guides candidates through algorithmic trade-offs, code clarity, and academic project ownership.',
+  },
+  {
+    role_key: 'ai_intern',
+    display_name: 'Artificial Intelligence Intern (AI Intern)',
+    description: 'Internship role for students focusing on machine learning foundations, Python data science stack, deep learning, evaluation metrics, and AI project deep-dives.',
+    skills: [
+      { key: 'python_ml_foundations', name: 'Python & Machine Learning Foundations' },
+      { key: 'deep_learning_models', name: 'Model Architectures & Deep Learning Basics' },
+      { key: 'data_preprocessing_eval', name: 'Data Preprocessing & Evaluation Metrics' },
+      { key: 'ai_projects_experience', name: 'AI & Machine Learning Project Deep-Dive' },
+      { key: 'genai_llm_concepts', name: 'Modern LLM & GenAI Fundamentals' },
+    ],
+    default_duration_mins: 25,
+    default_pacing: 'Balanced',
+    default_interviewer_tone: 'Curious, scientifically rigorous, supportive; probes candidate understanding of ML algorithms, evaluation pitfalls, and practical project experimentation.',
+  },
+  {
     role_key: 'sde',
     display_name: 'Software Development Engineer (SDE)',
     description: 'Design, build, and maintain high-throughput backend microservices, resilient event streaming pipelines, and clean API contracts.',

@@ -1,0 +1,117 @@
+{
+  "role_key": "ai_intern",
+  "display_name": "Artificial Intelligence Intern (AI Intern)",
+  "description": "Internship role for graduate and undergraduate students focusing on machine learning foundations, Python data science stack, deep learning, evaluation metrics, and AI project deep-dives.",
+  "version": 1,
+  "default_duration_mins": 25,
+  "default_interviewer_tone": "Curious, scientifically rigorous, supportive; probes candidate understanding of ML algorithms, evaluation pitfalls, and practical project experimentation.",
+  "default_pacing": "Balanced",
+  "suggested_certifications": [],
+  "question_style_notes": {
+    "entry": "Core statistical and ML concepts, loss functions, overfitting vs underfitting, PyTorch/NumPy basics, thesis or academic project walkthroughs, and modern GenAI literacy. No expectation of large-scale distributed training cluster management.",
+    "mid": "Foundational ML theory and clean model pipelines.",
+    "senior": "Foundational ML theory and clean model pipelines.",
+    "lead": "Foundational ML theory and clean model pipelines."
+  },
+  "skills": [
+    {
+      "key": "python_ml_foundations",
+      "name": "Python & Machine Learning Foundations",
+      "category": "Core Technical",
+      "description": "Demonstrates practical fluency with Python data science libraries (NumPy, Pandas, Scikit-learn) and core supervised/unsupervised algorithms.",
+      "spoken_topic_label": "Python and core machine learning fundamentals",
+      "rubric_l1": "Cannot explain standard algorithms (linear regression, decision trees, k-means); struggles with vectorization or basic NumPy operations.",
+      "rubric_l2": "Applies standard scikit-learn models, understands gradient descent intuition, and manipulates tabular data using NumPy and Pandas.",
+      "rubric_l3": "Explains loss function formulations, bias-variance trade-offs, regularization techniques (L1/L2), and prevents data leakage in feature transformations.",
+      "rubric_l4": "Analyzes algorithmic computational complexity of training and inference, vectorizes heavy pipelines, and customizes loss functions.",
+      "rubric_l5": "Demonstrates deep mathematical mastery of optimization theory, probabilistic modeling, and numerical stability in scientific computing."
+    },
+    {
+      "key": "deep_learning_models",
+      "name": "Model Architectures & Deep Learning Basics",
+      "category": "Core Technical",
+      "description": "Understands neural network building blocks, activation functions, backpropagation mechanics, and foundational deep learning architectures.",
+      "spoken_topic_label": "deep learning architectures and neural network fundamentals",
+      "rubric_l1": "Lacks conceptual grasp of backpropagation, weights, biases, or why non-linear activation functions (ReLU, GELU) are necessary.",
+      "rubric_l2": "Explains feedforward layers, activations, learning rates, and basic architectures (MLP, CNN, or basic RNN/Transformer concepts) using PyTorch or TensorFlow.",
+      "rubric_l3": "Details attention mechanisms, normalization layers (LayerNorm vs BatchNorm), vanishing/exploding gradients, and optimizer trade-offs (Adam vs SGD).",
+      "rubric_l4": "Diagnoses training instability, monitors gradients and loss curves, and implements custom PyTorch modules with clean tensor dimensionality handling.",
+      "rubric_l5": "Innovates on architectural variants, reasoning about self-attention computational complexity O(N^2) and positional encoding schemes."
+    },
+    {
+      "key": "data_preprocessing_eval",
+      "name": "Data Preprocessing & Evaluation Metrics",
+      "category": "Machine Learning",
+      "description": "Prepares clean training datasets, addresses class imbalance, and selects rigorous domain-appropriate evaluation metrics.",
+      "spoken_topic_label": "data preprocessing and model evaluation metrics",
+      "rubric_l1": "Defaults to accuracy for imbalanced datasets; neglects train/val/test splits or cross-validation.",
+      "rubric_l2": "Implements proper stratified train/val/test splits, handles missing values, and calculates precision, recall, and F1-score.",
+      "rubric_l3": "Evaluates ROC-AUC, PR-AUC, confusion matrices, and calibration curves; identifies data leakage across split boundaries.",
+      "rubric_l4": "Designs robust cross-validation schemes for non-IID or temporal data; handles severe distribution shift and out-of-distribution detection.",
+      "rubric_l5": "Formulates custom evaluation frameworks aligning technical model metrics with practical application constraints and latency bounds."
+    },
+    {
+      "key": "ai_projects_experience",
+      "name": "AI & Machine Learning Project Deep-Dive",
+      "category": "Project Experience",
+      "description": "Communicates personal technical ownership, experimentation hypotheses, failure modes, and discoveries in academic or personal AI projects.",
+      "spoken_topic_label": "AI project contributions and experimental findings",
+      "rubric_l1": "Cannot explain how models were trained or evaluated in claimed projects; relies on vague buzzwords without technical substance.",
+      "rubric_l2": "Describes project objective, data sources, baseline models tried, and quantitative improvements achieved.",
+      "rubric_l3": "Articulates experimental methodology, hyperparameter exploration, unexpected failure cases, and how blockers were overcome.",
+      "rubric_l4": "Rigorously analyzes error cases, ablation studies, and trade-offs between model complexity, inference speed, and accuracy.",
+      "rubric_l5": "Exhibits research-grade ownership, detailing novel modeling approaches, reproducible experiments, and clear post-mortem insights."
+    },
+    {
+      "key": "genai_llm_concepts",
+      "name": "Modern LLM & GenAI Fundamentals",
+      "category": "Generative AI",
+      "description": "Understands current generative AI concepts including prompt engineering, context windows, tokenization, embeddings, RAG, and fine-tuning basics.",
+      "spoken_topic_label": "modern LLM and generative AI concepts",
+      "rubric_l1": "Unfamiliar with basic tokenization, embeddings, temperature, or how transformer-based language models generate text.",
+      "rubric_l2": "Explains how prompts, context windows, and sampling temperature affect generation; understands vector embeddings and semantic search.",
+      "rubric_l3": "Compares RAG architectures with fine-tuning (LoRA/PEFT); identifies hallucination risks and strategies to mitigate grounding errors.",
+      "rubric_l4": "Evaluates LLM output quality using automated metrics and human-in-the-loop rubrics; optimizes prompt structured outputs (JSON schema).",
+      "rubric_l5": "Understands KV-cache memory dynamics, speculative decoding, and trade-offs between open-weights and proprietary model endpoints."
+    }
+  ],
+  "seniority_profiles": {
+    "entry": {
+      "python_ml_foundations": {
+        "included": true,
+        "tier": "P0",
+        "weight": 25.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      },
+      "deep_learning_models": {
+        "included": true,
+        "tier": "P0",
+        "weight": 20.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      },
+      "data_preprocessing_eval": {
+        "included": true,
+        "tier": "P0",
+        "weight": 20.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      },
+      "ai_projects_experience": {
+        "included": true,
+        "tier": "P0",
+        "weight": 20.0,
+        "target_level_min": "L2",
+        "target_level_max": "L4"
+      },
+      "genai_llm_concepts": {
+        "included": true,
+        "tier": "P1",
+        "weight": 15.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      }
+    }
+  }
+}

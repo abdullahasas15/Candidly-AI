@@ -1,0 +1,117 @@
+{
+  "role_key": "sde_intern",
+  "display_name": "Software Engineering Intern (SDE Intern)",
+  "description": "Internship role for graduate and undergraduate students focusing on core CS fundamentals, data structures, algorithms, clean code, and project deep-dives.",
+  "version": 1,
+  "default_duration_mins": 25,
+  "default_interviewer_tone": "Supportive, structured, intellectually curious; guides candidates through algorithmic trade-offs, code clarity, and academic project ownership.",
+  "default_pacing": "Balanced",
+  "suggested_certifications": [],
+  "question_style_notes": {
+    "entry": "Algorithmic thinking, time/space complexity analysis, coursework or capstone project walkthroughs, and debugging instincts. No expectation of large-scale production operations.",
+    "mid": "Foundational algorithms and clean code decomposition.",
+    "senior": "Foundational algorithms and clean code decomposition.",
+    "lead": "Foundational algorithms and clean code decomposition."
+  },
+  "skills": [
+    {
+      "key": "data_structures",
+      "name": "Data Structures & Algorithms",
+      "category": "Core Technical",
+      "description": "Demonstrates clear understanding of fundamental collections, computational complexity (Big-O), and algorithmic problem solving.",
+      "spoken_topic_label": "data structures and algorithmic problem solving",
+      "rubric_l1": "Cannot analyze basic Big-O time or space complexity; struggles to choose appropriate collections for linear or associative lookups.",
+      "rubric_l2": "Selects standard collections (arrays, hash maps, queues, trees) and correctly derives time complexity for straightforward algorithmic steps.",
+      "rubric_l3": "Proposes optimal solutions with clean edge-case awareness (null, empty, boundary conditions) and explains space-time trade-offs clearly.",
+      "rubric_l4": "Quickly explores alternative algorithmic paradigms (greedy, two-pointer, dynamic programming, graph traversal) and proves complexity bounds.",
+      "rubric_l5": "Demonstrates exceptional algorithmic intuition, easily identifying non-trivial optimizations, recurrence relations, and memory footprints."
+    },
+    {
+      "key": "cs_fundamentals",
+      "name": "Core CS & Concurrency Basics",
+      "category": "Core Technical",
+      "description": "Applies foundational concepts in operating systems, process vs thread memory models, basic synchronization, and networking protocols.",
+      "spoken_topic_label": "computer science and concurrency fundamentals",
+      "rubric_l1": "Confuses processes with threads; lacks understanding of stack vs heap memory or HTTP/TCP communication basics.",
+      "rubric_l2": "Distinguishes process isolation from shared thread memory; understands basic HTTP request lifecycles and standard OS resource concepts.",
+      "rubric_l3": "Explains race conditions, mutex locks, and deadlock prevention; accurately traces HTTP/TCP connections and network response codes.",
+      "rubric_l4": "Analyzes thread lifecycle states, socket timeouts, memory leaks, and CPU context switching trade-offs in multithreaded programs.",
+      "rubric_l5": "Deep grasp of memory management, virtual memory paging, CPU cache locality, and non-blocking I/O event patterns."
+    },
+    {
+      "key": "code_quality",
+      "name": "Problem Decomposition & Clean Code",
+      "category": "Software Engineering",
+      "description": "Breaks down ambiguous problems into clean, modular components with clear naming, single responsibilities, and readable structure.",
+      "spoken_topic_label": "problem decomposition and code quality",
+      "rubric_l1": "Produces monolithic, unstructured logic with cryptic variable naming and no separation of concerns.",
+      "rubric_l2": "Separates logic into functions with descriptive names and basic error handling, though may duplicate code across routines.",
+      "rubric_l3": "Structures clean, maintainable modular code adhering to DRY and single-responsibility principles with predictable control flow.",
+      "rubric_l4": "Designs elegant, extensible object-oriented or functional interfaces with robust error handling and defensive input validation.",
+      "rubric_l5": "Demonstrates exemplary software craft, anticipating API evolutions, contract boundaries, and maintainability pitfalls."
+    },
+    {
+      "key": "projects_experience",
+      "name": "Academic & Personal Projects Deep-Dive",
+      "category": "Project Experience",
+      "description": "Communicates personal technical contributions, architectural choices, and lessons learned from coursework, open-source, or hackathon projects.",
+      "spoken_topic_label": "academic and personal project experience",
+      "rubric_l1": "Vague about personal contributions; cannot explain the high-level architecture or why specific libraries/tools were chosen.",
+      "rubric_l2": "Accurately describes project goals, the tech stack used, and the specific modules or features they personally developed.",
+      "rubric_l3": "Articulates key design trade-offs, challenges encountered during implementation, and how technical blockers were resolved.",
+      "rubric_l4": "Critically reflects on project limitations, showing how they would re-architect the system for scalability, reliability, or better testing.",
+      "rubric_l5": "Demonstrates deep technical ownership of an impactful software project, detailing end-to-end data flow, deployment, and performance tuning."
+    },
+    {
+      "key": "testing_debugging",
+      "name": "Testing & Debugging Foundations",
+      "category": "Software Engineering",
+      "description": "Applies systematic debugging strategies and understands the value of unit testing, regression prevention, and edge-case coverage.",
+      "spoken_topic_label": "testing and debugging methodologies",
+      "rubric_l1": "Relies entirely on manual trial-and-error; unaware of unit testing concepts or how to inspect runtime stack traces.",
+      "rubric_l2": "Writes basic unit tests for happy-path functionality and uses print statements or debuggers to isolate predictable errors.",
+      "rubric_l3": "Develops comprehensive unit and integration tests covering boundary conditions; uses stack traces and logging to systematically isolate bugs.",
+      "rubric_l4": "Applies test-driven thinking, mocks external dependencies cleanly, and traces complex multi-component failure cascades.",
+      "rubric_l5": "Advocates for automated testing suites, mutation testing, and deterministic reproduction scripts for subtle intermittent defects."
+    }
+  ],
+  "seniority_profiles": {
+    "entry": {
+      "data_structures": {
+        "included": true,
+        "tier": "P0",
+        "weight": 25.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      },
+      "cs_fundamentals": {
+        "included": true,
+        "tier": "P0",
+        "weight": 20.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      },
+      "code_quality": {
+        "included": true,
+        "tier": "P0",
+        "weight": 20.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      },
+      "projects_experience": {
+        "included": true,
+        "tier": "P0",
+        "weight": 20.0,
+        "target_level_min": "L2",
+        "target_level_max": "L4"
+      },
+      "testing_debugging": {
+        "included": true,
+        "tier": "P1",
+        "weight": 15.0,
+        "target_level_min": "L2",
+        "target_level_max": "L3"
+      }
+    }
+  }
+}
