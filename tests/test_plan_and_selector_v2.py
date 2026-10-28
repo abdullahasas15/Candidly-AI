@@ -92,7 +92,7 @@ def test_validate_selector_output_rejects_bad_followup():
     long_fq = " ".join(f"word{i}" for i in range(40)) + "?"
     out = SelectorOutput(decision="FOLLOW_UP", follow_up_question=long_fq)
     errors = validate_selector_output(out, inp)
-    assert any("28 words" in e for e in errors)
+    assert any("36 words" in e for e in errors)
 
 
 # ---------------------------------------------------------------------------

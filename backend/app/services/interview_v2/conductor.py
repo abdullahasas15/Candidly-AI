@@ -3083,7 +3083,7 @@ def _commit_current_turn(state: ConductorState, now_ms: int) -> Tuple[ConductorS
 
     # Conductor: In SKILL_ANCHOR, SKILL_FOLLOWUP, or INTRO, emit RequestDecision and enter AWAIT_DECISION sub-state
     if state.phase in (ConductorPhase.SKILL_ANCHOR, ConductorPhase.SKILL_FOLLOWUP, ConductorPhase.INTRO):
-        if state.phase == ConductorPhase.INTRO:
+        if state.phase == ConductorPhase.INTRO or state.current_skill_index < 0:
             curr_skill = "Introduction"
             curr_q_text = curr_q.question_text if curr_q else "To start off, could you please introduce yourself and share highlights from your key projects and experiences?"
             probes_list = []
@@ -3094,7 +3094,7 @@ def _commit_current_turn(state: ConductorState, now_ms: int) -> Tuple[ConductorS
             followups_used = 0
             time_left_ms = 300000
         else:
-            if not (0 <= state.current_skill_index < len(state.skill_names)):
+            if state.current_skill_index >= len(state.skill_names):
                 return _transition_to_qa(state)
             curr_skill = state.skill_names[state.current_skill_index]
             sq = state.skill_questions.get(curr_skill, {})
@@ -3379,8 +3379,8 @@ def validate_and_apply_decision(
         return state, effects
 
     # 2.5 Intro phase: Allow dynamic LLM question generation, or transition to the first skill anchor
-    if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO:
-        llm_q = (decision.get("question") or decision.get("follow_up_question") or "").strip()
+    if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO or state.current_skill_index < 0:
+        llm_q = ((decision.get("question") or decision.get("follow_up_question") or "") if isinstance(decision, dict) else "").strip()
         if llm_q:
             question_text = llm_q
         else:
@@ -3794,7 +3794,7 @@ def validate_and_apply_decision(
 
         if matched_idx >= 0:
             state.current_skill_index = matched_idx
-        elif (state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO) and state.skill_names:
+        elif (state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO or state.current_skill_index < 0) and state.skill_names:
             state.current_skill_index = 0
         elif curr_q is not None and curr_q.kind in ("background", "resume_probe") and state.skill_names:
             # Leaving the projects walkthrough: the first REAL skill starts at
@@ -3871,8 +3871,11 @@ def validate_and_apply_decision(
 
     else:
         # action in ("follow_up", "clarify")
-        state.phase = ConductorPhase.SKILL_FOLLOWUP
-        state.followups_used_per_skill[curr_skill] = followups_used + 1
+        if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO or state.current_skill_index < 0:
+            state.phase = ConductorPhase.INTRO
+        else:
+            state.phase = ConductorPhase.SKILL_FOLLOWUP
+            state.followups_used_per_skill[curr_skill] = followups_used + 1
         state.parent_slot_id = state.current_slot_id or (getattr(curr_q, "id", None) if curr_q else None)
         state.current_slot_id = None
         state.topic_index = state.current_skill_index + 1 if 0 <= state.current_skill_index < len(state.skill_names) else 1
