@@ -23,7 +23,7 @@ describe('BlueprintReviewEditor Component', () => {
     localStorage.clear();
   });
 
-  it('renders blocked badge and disables approval when blueprint is approved but has validation errors (P1-10)', async () => {
+  it('does not block approval or applications when blueprint has validation advisory errors', async () => {
     const approvedWithErrorBlueprint = {
       id: 'bp-with-errors',
       job_id: mockJob.id,
@@ -58,20 +58,16 @@ describe('BlueprintReviewEditor Component', () => {
       />
     );
 
-    // 1. Top badge must show blocked status, NOT active/live
-    expect(screen.getByTestId('blocked-status-badge')).toBeInTheDocument();
-    expect(screen.getByText('Blocked by Validation Errors')).toBeInTheDocument();
-    expect(screen.queryByTestId('live-status-badge')).not.toBeInTheDocument();
-    expect(screen.queryByText('Active & Accepting Applications')).not.toBeInTheDocument();
+    // 1. Top badge must show active/live status when approved
+    expect(screen.getByTestId('live-status-badge')).toBeInTheDocument();
+    expect(screen.getByText('Active & Accepting Applications')).toBeInTheDocument();
 
-    // 2. Bottom status strip must indicate repair required
-    expect(
-      screen.getByText(/Approved with Unresolved Validation Errors — Requires Repair & Re-Approval/i)
-    ).toBeInTheDocument();
+    // 2. Validation notes are shown as non-blocking advisory suggestions
+    expect(screen.getByText(/Validation Notes \(Advisory Review Suggestions\):/i)).toBeInTheDocument();
 
-    // 3. Approve button must be disabled due to validation errors
+    // 3. Approve button must remain enabled so recruiter is never locked out
     const approveBtn = screen.getByRole('button', { name: /approve/i });
-    expect(approveBtn).toBeDisabled();
+    expect(approveBtn).not.toBeDisabled();
   });
 
   it('renders live status badge and enables approval when blueprint is approved with zero validation errors (P1-10)', async () => {

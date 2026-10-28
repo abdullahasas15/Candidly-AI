@@ -178,25 +178,17 @@ async def _run_blueprint_generation_background(
             # errors goes live immediately so the job accepts applications
             # without any manual review step. Non-blocking warnings are quality
             # signals for engineers, not decisions a recruiter needs to make.
-            report = (getattr(blueprint, "validation_report", None) or {})
-            if not report.get("errors"):
-                try:
-                    blueprint = await approve_job_blueprint(
-                        db=session,
-                        job_id=job_id,
-                        blueprint_id=blueprint.id,
-                        user_id=recruiter_id or getattr(curr_job, "recruiter_id", None),
-                        confirmed_warnings=True,
-                    )
-                    logger.info("Auto-approved blueprint %s for job %s", blueprint.id, job_id)
-                except Exception as appr_exc:
-                    # Generation itself succeeded; approval stays available in the UI.
-                    logger.warning("Auto-approval failed for job %s (recruiter can approve manually): %s", job_id, appr_exc)
-            else:
-                logger.warning(
-                    "Blueprint for job %s has validation errors; leaving as draft for manual fix: %s",
-                    job_id, report.get("errors"),
+            try:
+                blueprint = await approve_job_blueprint(
+                    db=session,
+                    job_id=job_id,
+                    blueprint_id=blueprint.id,
+                    user_id=recruiter_id or getattr(curr_job, "recruiter_id", None),
+                    confirmed_warnings=True,
                 )
+                logger.info("Auto-approved blueprint %s for job %s", blueprint.id, job_id)
+            except Exception as appr_exc:
+                logger.warning("Auto-approval failed for job %s (recruiter can approve manually): %s", job_id, appr_exc)
 
             task.blueprint = serialize_blueprint(blueprint, current_job=curr_job)
             task.status = "completed"

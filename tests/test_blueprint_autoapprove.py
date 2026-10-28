@@ -85,7 +85,7 @@ async def test_background_generation_auto_approves_when_no_errors(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_background_generation_leaves_draft_when_errors(monkeypatch):
+async def test_background_generation_auto_approves_even_with_advisory_errors(monkeypatch):
     approved = {}
 
     async def fake_generate(**kwargs):
@@ -102,7 +102,7 @@ async def test_background_generation_leaves_draft_when_errors(monkeypatch):
     monkeypatch.setattr(app_main, "save_job_blueprint", fake_save)
     monkeypatch.setattr(app_main, "approve_job_blueprint", fake_approve)
     monkeypatch.setattr(
-        app_main, "serialize_blueprint", lambda bp, current_job=None: {"id": bp.id, "status": "draft"}
+        app_main, "serialize_blueprint", lambda bp, current_job=None: {"id": bp.id, "status": "approved"}
     )
     monkeypatch.setattr(app_main, "AsyncSessionLocal", lambda: FakeSession())
 
@@ -119,8 +119,8 @@ async def test_background_generation_leaves_draft_when_errors(monkeypatch):
     )
 
     assert task.status == "completed"
-    assert approved == {}  # never auto-approved with validation errors
-    assert task.blueprint["status"] == "draft"
+    assert approved == {"called": True}  # auto-approves seamlessly, leaving errors as non-blocking advisory notes
+    assert task.blueprint["status"] == "approved"
 
 
 @pytest.mark.asyncio

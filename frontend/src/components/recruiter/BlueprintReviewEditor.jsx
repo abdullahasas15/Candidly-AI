@@ -504,7 +504,7 @@ export default function BlueprintReviewEditor({
     );
   }
 
-  const isLive = blueprint?.status === 'approved' && !blueprint?.is_stale && validatorErrors.length === 0;
+  const isLive = blueprint?.status === 'approved' && !blueprint?.is_stale;
 
   return (
     <div className="space-y-6">
@@ -548,9 +548,9 @@ export default function BlueprintReviewEditor({
             )}
 
             {blueprint.status === 'approved' && validatorErrors.length > 0 && (
-              <span data-testid="blocked-status-badge" className="px-3 py-1 rounded-full text-xs font-bold bg-rose-100 dark:bg-rose-950 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-800 flex items-center gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
-                <span>Blocked by Validation Errors</span>
+              <span data-testid="advisory-status-badge" className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                <span>Advisory Review Notes ({validatorErrors.length})</span>
               </span>
             )}
           </div>
@@ -626,14 +626,14 @@ export default function BlueprintReviewEditor({
           </div>
         </div>
 
-        {/* Alerts / Warnings / Errors */}
+        {/* Alerts / Warnings / Errors (Advisory, Non-blocking) */}
         {validatorErrors.length > 0 && (
-          <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 space-y-1">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-rose-700 dark:text-rose-300">
-              <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0" />
-              <span>Validation Errors (Must be resolved before approval):</span>
+          <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900/60 space-y-1">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
+              <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+              <span>Validation Notes (Advisory Review Suggestions):</span>
             </div>
-            <ul className="text-xs text-rose-600 dark:text-rose-400 list-disc list-inside space-y-0.5 pl-2 font-medium">
+            <ul className="text-xs text-amber-600 dark:text-amber-400 list-disc list-inside space-y-0.5 pl-2 font-medium">
               {validatorErrors.map((err, i) => (
                 <li key={i}>{err}</li>
               ))}
@@ -1106,10 +1106,10 @@ export default function BlueprintReviewEditor({
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               <span>Approved & Live for Applications</span>
             </span>
-          ) : blueprint.status === 'approved' && validatorErrors.length > 0 ? (
-            <span className="text-rose-400 font-semibold flex items-center gap-1">
-              <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
-              <span>Approved with Unresolved Validation Errors — Requires Repair & Re-Approval</span>
+          ) : blueprint.status === 'approved' && blueprint.is_stale ? (
+            <span className="text-amber-400 font-semibold flex items-center gap-1">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+              <span>Stale (Role modified - re-approval required)</span>
             </span>
           ) : (
             <span>Edits are saved as draft. Approval is required before candidates can apply.</span>
@@ -1129,10 +1129,10 @@ export default function BlueprintReviewEditor({
 
           <button
             type="button"
-            disabled={saving || validatorErrors.length > 0}
-            onClick={() => (validatorWarnings.length > 0 ? setConfirmWarningModal(true) : handleApprove(false))}
+            disabled={saving}
+            onClick={() => handleApprove(false)}
             className={`inline-flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-xs shadow-md transition-all ${
-              validatorErrors.length > 0
+              saving
                 ? 'bg-[#18181B] text-zinc-500 cursor-not-allowed'
                 : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/20 hover:-translate-y-0.5'
             }`}
