@@ -3383,8 +3383,6 @@ def validate_and_apply_decision(
         llm_q = (decision.get("question") or decision.get("follow_up_question") or "").strip()
         if llm_q:
             question_text = llm_q
-            if not transition_prefix:
-                transition_prefix = ack or "Great to meet you."
         else:
             action = "new_topic"
             # Background-family continuation: if a background question follows in plan order

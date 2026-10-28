@@ -561,7 +561,7 @@ async def _enrich_jobs_with_blueprint_status(jobs: List[JobPosting], db: AsyncSe
             job.blueprint_status = bp.status
             job.blueprint_is_stale = is_stale
             job.blueprint_has_errors = has_errors
-            job.accepts_applications = (bp.status == "approved" and not is_stale and not has_errors)
+            job.accepts_applications = (bp.status == "approved" and not is_stale)
         else:
             job.blueprint_status = None
             job.blueprint_is_stale = False
