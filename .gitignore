@@ -115,4 +115,6 @@ tests/__pycache__/
 *.pyc
 scripts/
 docs/
+candidly_report/
+
 
