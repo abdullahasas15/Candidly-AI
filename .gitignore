@@ -114,7 +114,10 @@ ARCHITECTURE_AND_CODEBASE_DOSSIER.md
 tests/__pycache__/
 *.pyc
 scripts/
-docs/
+docs/*
+!docs/plans/
 candidly_report/
+.agent/
+
 
 
