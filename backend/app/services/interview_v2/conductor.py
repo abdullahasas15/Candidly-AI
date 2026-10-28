@@ -3378,39 +3378,41 @@ def validate_and_apply_decision(
         state.decision_start_ms = 0
         return state, effects
 
-    # 2.5 Intro phase override: Intro answer always transitions toward the first skill topic (new_topic)
+    # 2.5 Intro phase: Allow dynamic LLM question generation, or transition to the first skill anchor
     if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO:
-        action = "new_topic"
-        # Background-family continuation: if the projects walkthrough
-        # (resume_probe) or another background question follows in plan order
-        # and hasn't been asked, ask it next instead of jumping to skills —
-        # the interview opens with the candidate's own work, as designed.
-        next_bg = None
-        for q in sorted(state.questions, key=lambda x: x.question_index):
-            if (
-                q.question_index > state.current_question_index
-                and q.kind in ("background", "resume_probe")
-                and q.question_text not in state.asked_questions_history
-            ):
-                next_bg = q
-                break
-        if next_bg is not None:
-            question_text = next_bg.question_text
-            target_skill = ""
+        llm_q = (decision.get("question") or decision.get("follow_up_question") or "").strip()
+        if llm_q:
+            question_text = llm_q
             if not transition_prefix:
-                transition_prefix = "Great to meet you."
+                transition_prefix = ack or "Great to meet you."
         else:
-            # The intro must always deliver the exact stored anchor wording; never a
-            # model-authored question that would bypass the prepared script.
-            if state.skill_names:
-                target_skill = state.skill_names[0]
-            elif not target_skill:
+            action = "new_topic"
+            # Background-family continuation: if a background question follows in plan order
+            # and hasn't been asked, ask it next instead of jumping to skills.
+            next_bg = None
+            for q in sorted(state.questions, key=lambda x: x.question_index):
+                if (
+                    q.question_index > state.current_question_index
+                    and q.kind in ("background", "resume_probe")
+                    and q.question_text not in state.asked_questions_history
+                ):
+                    next_bg = q
+                    break
+            if next_bg is not None:
+                question_text = next_bg.question_text
                 target_skill = ""
-            anchor_q = state.skill_questions.get(target_skill, {}).get("anchor") if target_skill else None
-            if anchor_q:
-                question_text = anchor_q.question_text
-            if not transition_prefix:
-                transition_prefix = f"Let's begin with {target_skill}."
+                if not transition_prefix:
+                    transition_prefix = "Great to meet you."
+            else:
+                if state.skill_names:
+                    target_skill = state.skill_names[0]
+                elif not target_skill:
+                    target_skill = ""
+                anchor_q = state.skill_questions.get(target_skill, {}).get("anchor") if target_skill else None
+                if anchor_q:
+                    question_text = anchor_q.question_text
+                if not transition_prefix:
+                    transition_prefix = f"Let's begin with {target_skill}."
 
     # 2.6 Repeat-request / connectivity guard: when the committed "answer" is
     # actually the candidate saying they never saw or heard the question (e.g.

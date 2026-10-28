@@ -560,3 +560,40 @@ def test_conductor_uses_weight_proportional_followup_caps():
     state, _ = start_session(plan)
     assert state.max_followups_per_skill.get("Python") == 4
     assert state.max_followups_per_skill.get("Distributed Systems") == 1
+
+
+def test_dynamic_llm_question_on_intro_transition():
+    """The conductor must deliver the LLM's dynamic question after candidate intro instead of forcing static AGC template."""
+    plan = _make_plan()
+    plan["questions"].insert(2, _mk_q(
+        10, "resume_probe", "",
+        "While reviewing your background, your project AGC stood out to me. Walk me through it."
+    ))
+    state, _ = start_session(plan)
+    state, _ = say_done(state, 2000)
+    state, _ = step(state, ReadyButton(now_ms=2100))
+    state, _ = say_done(state, 3000)
+    # Candidate speaks their intro
+    state, _ = step(state, TurnEnd(text="I am Abdullah, an AI engineer working on multi-agent LLM systems.", turn_id="t_intro", now_ms=4000))
+    state, effects = step(state, Tick(now_ms=4300))
+    req = next(e for e in effects if isinstance(e, RequestDecision))
+
+    # LLM decision returns a dynamically generated agentic follow-up question
+    llm_dynamic_q = "You mentioned working on multi-agent LLM systems; what was the hardest coordination issue you solved?"
+    state, effects = step(
+        state,
+        DecisionReady(
+            token=req.token,
+            decision={
+                "action": "follow_up",
+                "question": llm_dynamic_q,
+                "ack": "Great to meet you.",
+            },
+            now_ms=4600,
+        ),
+    )
+    # Conductor must speak the LLM's dynamic question, NOT the static AGC template
+    speak_texts = [e.text for e in effects if isinstance(e, Speak)]
+    assert any(llm_dynamic_q in t for t in speak_texts), f"Expected dynamic question in speak texts, got: {speak_texts}"
+    assert not any("While reviewing your background" in t for t in speak_texts)
+
