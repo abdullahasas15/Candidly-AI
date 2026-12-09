@@ -654,6 +654,7 @@ async def stream_decision_with_ack_first(
     user_stable_prefix: Optional[str] = None,
     user_volatile_suffix: Optional[str] = None,
     on_question_partial: Optional[Callable[[str], None]] = None,
+    request_timeout: float = 5.0,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Stream decision JSON using Bedrock (primary) with failover to Gemini (secondary).
 
@@ -729,7 +730,7 @@ async def stream_decision_with_ack_first(
             tokens: List[str] = []
             ack_emitted = False
 
-            async with client.stream("POST", url, headers=headers, json=attempt_payload, timeout=5.0) as resp:
+            async with client.stream("POST", url, headers=headers, json=attempt_payload, timeout=request_timeout) as resp:
                 resp.raise_for_status()
                 async for chunk in resp.aiter_bytes():
                     buffer.add_data(chunk)
@@ -789,7 +790,7 @@ async def stream_decision_with_ack_first(
                 ):
                     logger.warning("Bedrock rejected cachePoint payload (%s); retrying without prompt caching", err_str[:120])
                     continue
-                logger.warning("Amazon Bedrock stream call failed (%s)", bed_exc)
+                logger.warning("Amazon Bedrock stream call failed (%s): %s", type(bed_exc).__name__, bed_exc)
                 call_metrics["error"] = str(bed_exc)[:120]
                 break
 

@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 from fastapi import BackgroundTasks, FastAPI, Depends, HTTPException, status, File, UploadFile, Form, Body, Response, Header
+from backend.app.services.interview_v2.plan_writer import PLAN_VERSION, PlanPreparationError, is_candidate_plan
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,7 +57,6 @@ from backend.app.services.resume_parser import (
     detect_discrepancies
 )
 from backend.app.services.question_generation.provider import check_ai_provider_health
-from backend.app.services.question_generation.persistence import generate_for_application
 from backend.app.services.interview.state_machine import SessionState, transition_session, InterviewPhase
 from backend.app.services.interview.live_session import interview_manager, InterviewerBusyError
 from backend.app.services.interview.turn_evaluator import evaluate_interview_session
@@ -315,15 +315,6 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-async def _generate_application_questions(application_id: str) -> None:
-    """[DEPRECATED] Legacy question generation off-request; preserved for legacy sessions without blueprints."""
-    try:
-        async with AsyncSessionLocal() as session:
-            await generate_for_application(application_id, session)
-    except Exception:
-        logger.exception("Interview question generation failed for application %s", application_id)
-
-
 async def _run_candidate_personalization(application_id: str) -> None:
     async with resource_lease("prepare:" + application_id) as acquired:
         if acquired:
@@ -349,57 +340,53 @@ async def _prepare_candidate_application(application_id: str) -> None:
                 return
 
             job = application.job
-            if job.active_blueprint_id:
-                from backend.app.services.interview.personalization import generate_candidate_personalization
-                from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
+            from backend.app.services.interview.personalization import generate_candidate_personalization
+            from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
 
-                latest = await db.scalar(select(InterviewSession).where(
-                    InterviewSession.application_id == application.id
-                ).order_by(InterviewSession.created_at.desc()).limit(1))
-                if latest and (latest.started_at or (latest.runtime_state or {}).get("script_plan")):
-                    return
-                run = InterviewGenerationRun(
-                    application_id=application.id, job_id=job.id, status="running",
-                    prompt_template_version="r3_blueprint", input_snapshot_hash="blueprint_" + str(job.active_blueprint_id),
-                    model_name=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash"),
+            latest = await db.scalar(select(InterviewSession).where(
+                InterviewSession.application_id == application.id
+            ).order_by(InterviewSession.created_at.desc()).limit(1))
+            if latest and (latest.started_at or is_candidate_plan((latest.runtime_state or {}).get("script_plan"), application.id)):
+                return
+            run = InterviewGenerationRun(
+                application_id=application.id, job_id=job.id, status="running",
+                prompt_template_version="r3_blueprint", input_snapshot_hash="blueprint_" + str(job.active_blueprint_id),
+                model_name=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash"),
+            )
+            db.add(run)
+            await db.commit()
+            run_id = run.id
+            # 1. Non-blocking candidate personalization
+            await generate_candidate_personalization(application.id, db)
+
+            # 2. Find or create scheduled interview session
+            sess_stmt = (
+                select(InterviewSession)
+                .where(
+                    InterviewSession.application_id == application.id,
+                    InterviewSession.status.in_(["scheduled", "preflight"]),
                 )
-                db.add(run)
-                await db.commit()
-                run_id = run.id
-                # 1. Non-blocking candidate personalization
-                await generate_candidate_personalization(application.id, db)
-
-                # 2. Find or create scheduled interview session
-                sess_stmt = (
-                    select(InterviewSession)
-                    .where(
-                        InterviewSession.application_id == application.id,
-                        InterviewSession.status.in_(["scheduled", "preflight"]),
-                    )
-                    .order_by(InterviewSession.created_at.desc())
+                .order_by(InterviewSession.created_at.desc())
+            )
+            session = (await db.execute(sess_stmt)).scalars().first()
+            if not session:
+                session = InterviewSession(
+                    application_id=application.id,
+                    job_id=job.id,
+                    status="scheduled",
+                    duration_planned_mins=job.interview_duration_mins or 20,
+                    gemini_model_used=os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite"),
                 )
-                session = (await db.execute(sess_stmt)).scalars().first()
-                if not session:
-                    session = InterviewSession(
-                        application_id=application.id,
-                        job_id=job.id,
-                        status="scheduled",
-                        duration_planned_mins=job.interview_duration_mins or 20,
-                        gemini_model_used=os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite"),
-                    )
-                    db.add(session)
-                    await db.flush()
+                db.add(session)
+                await db.flush()
 
-                # 3. Ensure authoritative ScriptPlan and synchronized question rows
-                await ensure_session_script_plan(db, session)
+            # 3. Ensure authoritative ScriptPlan and synchronized question rows
+            await ensure_session_script_plan(db, session)
 
-                run.status = "succeeded"
-                run.completed_at = datetime.utcnow()
-                await db.commit()
-                logger.info("Personalization and script plan ensured for app %s", application.id)
-            else:
-                # Fallback to legacy generator for jobs without blueprints
-                await generate_for_application(application_id, db)
+            run.status = "succeeded"
+            run.completed_at = datetime.utcnow()
+            await db.commit()
+            logger.info("Personalization and script plan ensured for app %s", application.id)
     except Exception:
         logger.exception("Candidate personalization/plan materialization failed for application %s", application_id)
         if run_id:
@@ -570,6 +557,11 @@ def _candidate_application_payload(application: JobApplication) -> dict:
             else None
         ),
     }
+
+@app.exception_handler(PlanPreparationError)
+async def plan_preparation_error(request, exc):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 
 @app.post("/api/demo-requests", status_code=201)
 async def request_demo(payload: DemoRequestCreate, db: AsyncSession = Depends(get_db)):
@@ -1454,13 +1446,8 @@ async def create_interview_session(
     db.add(session)
     await db.flush()
 
-    if application.job and application.job.active_blueprint_id:
-        from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
-        try:
-            await ensure_session_script_plan(db, session)
-        except Exception as e:
-            logger.warning("Could not auto-generate plan during session creation: %s", e)
-
+    from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
+    await ensure_session_script_plan(db, session)
     await db.commit()
 
     stmt = (
@@ -1504,73 +1491,10 @@ async def get_application_interview_session(
         .order_by(InterviewSession.created_at.desc())
     )
     session = (await db.execute(session_stmt)).scalars().first()
-    if session:
-        is_blueprint_backed = bool(application.job and application.job.active_blueprint_id)
-        has_plan = bool(session.runtime_state and session.runtime_state.get("script_plan"))
-        has_questions = bool(session.questions)
-        if is_blueprint_backed and session.status == "scheduled" and (not has_plan or not has_questions):
-            from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
-            await ensure_session_script_plan(db, session)
-            await db.commit()
-            # Re-select with relationships to avoid stale cached objects
-            session_stmt_fresh = (
-                select(InterviewSession)
-                .where(InterviewSession.id == session.id)
-                .options(
-                    selectinload(InterviewSession.questions),
-                    selectinload(InterviewSession.application),
-                    selectinload(InterviewSession.job),
-                )
-                .execution_options(populate_existing=True)
-            )
-            session = (await db.execute(session_stmt_fresh)).scalars().first()
-    else:
-        if application.job and application.job.active_blueprint_id:
-            # Concurrent starts must reuse the same scheduled session.
-            await db.scalar(select(JobApplication.id).where(JobApplication.id == application_id).with_for_update())
-            existing = (await db.execute(session_stmt)).scalars().first()
-            if existing:
-                return CandidateInterviewSessionResponse.model_validate(existing).model_dump(mode="json")
-            from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
-            new_sess = InterviewSession(
-                application_id=application_id,
-                job_id=application.job_id,
-                status="scheduled",
-                duration_planned_mins=application.job.interview_duration_mins or 20,
-                gemini_model_used=os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite"),
-            )
-            db.add(new_sess)
-            await db.flush()
-            await ensure_session_script_plan(db, new_sess)
-            await db.commit()
-            session_stmt_fresh = (
-                select(InterviewSession)
-                .where(InterviewSession.id == new_sess.id)
-                .options(
-                    selectinload(InterviewSession.questions),
-                    selectinload(InterviewSession.application),
-                    selectinload(InterviewSession.job),
-                )
-                .execution_options(populate_existing=True)
-            )
-            session = (await db.execute(session_stmt_fresh)).scalars().first()
-        else:
-            run_stmt = (
-                select(InterviewGenerationRun)
-                .where(InterviewGenerationRun.application_id == application_id)
-                .order_by(InterviewGenerationRun.created_at.desc())
-            )
-            run = (await db.execute(run_stmt)).scalars().first()
-            if run and run.status == "failed":
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Interview question generation failed: {run.failure_reason or 'unknown error'}",
-                )
-            raise HTTPException(
-                status_code=409,
-                detail="Interview questions are still being generated. Refresh shortly.",
-            )
-
+    if not session or (not session.started_at and not is_candidate_plan(
+        (session.runtime_state or {}).get("script_plan"), application_id
+    )):
+        raise HTTPException(status_code=409, detail="Candidate questions are not ready. Retry interview preparation.")
     return CandidateInterviewSessionResponse.model_validate(session).model_dump(mode="json")
 
 
@@ -1618,25 +1542,11 @@ async def start_interview_session(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot start interview session with terminal status '{session.status}'",
         )
-    is_blueprint_backed = bool(session.job and session.job.active_blueprint_id)
-    has_plan = bool(session.runtime_state and session.runtime_state.get("script_plan"))
-    has_questions = bool(session.questions)
-    if is_blueprint_backed and (not has_plan or not has_questions):
-        from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
-        await ensure_session_script_plan(db, session)
-        await db.flush()
-        # Refresh relationships after plan sync
-        session_stmt_refresh = (
-            select(InterviewSession)
-            .where(InterviewSession.id == session.id)
-            .options(
-                selectinload(InterviewSession.questions),
-                selectinload(InterviewSession.application),
-                selectinload(InterviewSession.job),
-            )
-            .execution_options(populate_existing=True)
-        )
-        session = (await db.execute(session_stmt_refresh)).scalars().first()
+    if not session.is_practice and not session.started_at and (
+        not is_candidate_plan((session.runtime_state or {}).get("script_plan"), session.application_id)
+        or not session.questions
+    ):
+        raise HTTPException(status_code=409, detail="Prepare the candidate's interview questions before starting.")
 
     try:
         if session.status == SessionState.SCHEDULED.value:
@@ -2195,6 +2105,8 @@ async def create_interview_ws_ticket(
     if session.status in {"completed", "cancelled", "abandoned"}:
         raise HTTPException(status_code=409, detail="Interview session has ended")
 
+    if not session.is_practice and not session.started_at:
+        raise HTTPException(status_code=409, detail="Start the prepared interview before connecting.")
     ticket = create_access_token(
         {
             "sub": current_user.id,
@@ -2408,6 +2320,7 @@ async def list_candidate_applications(
     generation_status = dict(runs)
     sessions = (await db.execute(select(
         InterviewSession.application_id, InterviewSession.id, InterviewSession.status,
+        InterviewSession.runtime_state["script_plan"]["prompt_version"].as_string().label("plan_version"),
         select(InterviewQuestion.id).where(InterviewQuestion.session_id == InterviewSession.id).exists().label("prepared")
     ).where(InterviewSession.application_id.in_(ids), InterviewSession.is_practice.is_(False))
      .order_by(InterviewSession.created_at, InterviewSession.id))).all()
@@ -2427,9 +2340,11 @@ async def list_candidate_applications(
             or (session and session.status == "completed")
         )
 
+        if session and session.status in {"scheduled", "preflight"} and session.plan_version != PLAN_VERSION and gen_status != "running":
+            gen_status = "failed"
         is_ready = bool(not is_completed and (
             session and (session.status in {"in_progress", "paused"} or
-                         (session.status in {"scheduled", "preflight"} and session.prepared and gen_status != "running"))
+                         (session.status in {"scheduled", "preflight"} and session.prepared and gen_status == "succeeded"))
         ))
         candidate_summary = summaries.get(session.id) if session else None
         feedback_submitted = bool(session and session.id in feedback)
@@ -3504,7 +3419,16 @@ async def regenerate_interview_plan(
     if not app.resume or not app.resume.file_data:
         raise HTTPException(status_code=422, detail="Application has no PDF resume uploaded")
 
-    run = await generate_for_application(application_id, db, force=True)
+    from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
+    async with resource_lease("prepare:" + application_id) as acquired:
+        if not acquired:
+            raise HTTPException(status_code=409, detail="Question generation is already running.")
+        session = await db.scalar(select(InterviewSession).where(
+            InterviewSession.application_id == application_id
+        ).order_by(InterviewSession.created_at.desc()).limit(1).with_for_update())
+        if not session or session.started_at or session.status not in {"scheduled", "preflight"}:
+            raise HTTPException(status_code=409, detail="Only an unstarted candidate plan can be regenerated.")
+        await ensure_session_script_plan(db, session, force_regenerate=True)
     return await get_application_interview_plan(application_id, current_user=current_user, db=db)
 
 

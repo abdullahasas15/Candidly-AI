@@ -410,22 +410,8 @@ async def load_real_session_script(session_id: str) -> Tuple[Optional[InterviewS
 
         # If questions were not materialized yet or no plan pinned, ensure script plan for blueprint-backed non-practice sessions
         if not script_plan and not getattr(session, "is_practice", False):
-            job = getattr(session, "job", None)
-            blueprint_id = getattr(session, "blueprint_id", None) or (getattr(job, "active_blueprint_id", None) if job else None)
-            if blueprint_id:
-                try:
-                    from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
-                    script_plan = await ensure_session_script_plan(db, session)
-                except Exception as plan_err:
-                    logger.warning("ensure_session_script_plan fallback to blueprint materializer: %s", plan_err)
-                    if not session.questions or len(session.questions) == 0:
-                        from backend.app.services.interview.plan_materializer import materialize_blueprint_session_plan
-                        await materialize_blueprint_session_plan(session, db)
-                        await db.commit()
-            elif not session.questions or len(session.questions) == 0:
-                from backend.app.services.interview.plan_materializer import materialize_blueprint_session_plan
-                await materialize_blueprint_session_plan(session, db)
-                await db.commit()
+            from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
+            script_plan = await ensure_session_script_plan(db, session)
 
             # Reload with full eager options
             result2 = await db.execute(

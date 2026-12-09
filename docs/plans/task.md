@@ -46,3 +46,9 @@ Fixed caption completion to wait for browser playback to drain and made duplicat
 The job blueprint now records the skill budget and rubric expectations. Applying creates the candidate interview plan using the job description, résumé, and competencies. The candidate dashboard checks for prepared question rows before offering a fresh start. Existing completed interviews retain their saved scripts.
 
 The recruiter transcript renderer reads the API's text field. All 32 turns of the reported interview contained text. The live room ignores speculative question text, reveals the accepted utterance against browser PCM playback, and refills its audio buffer after an underrun. Caption boundaries are estimated from playback samples. The microphone uses the device audio context rate and sends resampled 16 kHz PCM. The live transcription connection continues receiving silent PCM during interviewer playback. The fallback selector no longer prepends a fixed transition to each new question.
+
+### Candidate-only question generation, 10 December
+
+For job applicants, submission prepares a versioned interview plan bound to the application. The model receives the résumé, job description, competencies and structural slots. It must supply wording for every slot. An unavailable provider or incomplete plan fails preparation and enables retry. Older scheduled plans need regeneration. A recruiter can regenerate an unstarted plan through the same writer. Follow-ups use the live answer, and a decision timeout can advance to the next question already generated for this application.
+
+The PostgreSQL workflow test exercises failed preparation, blocked start, successful retry, answer persistence and recruiter review using a simulated question provider. A separate live speech check synthesized a sentence with Deepgram Aura and transcribed it correctly with Flux. Both Bedrock Nova Pro and Nova Lite returned HTTP 403 AccessDeniedException in the live provider check.

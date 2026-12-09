@@ -77,6 +77,7 @@ class HydratedInterviewContext:
     def to_generation_prompt_vars(self) -> Dict[str, Any]:
         """Produce sanitized variables for pre-interview script writing templates."""
         cand_dict = {
+            "resume_summary": self.resume_raw_summary,
             "name": self.candidate_first_name,
             "years_of_experience": self.self_reported_experience_years,
             "fit_pitch": self.fit_pitch,

@@ -2,7 +2,7 @@
 
 Transforms a deterministic PlanSkeleton into a personalized interview script
 using prompt templates and bounded LLM wording generation, with strict
-one-to-one slot validation, repair loop, and deterministic skeleton fallback.
+one-to-one slot validation, repair loop, and application-scoped persistence.
 """
 
 import json
@@ -44,6 +44,18 @@ from backend.app.services.llm_router import clean_json_markdown
 logger = logging.getLogger(__name__)
 
 
+PLAN_VERSION = "candidate_generated_v2"
+
+
+def is_candidate_plan(raw, application_id):
+    return (isinstance(raw, dict) and raw.get("prompt_version") == PLAN_VERSION
+            and raw.get("application_id") == application_id)
+
+
+class PlanPreparationError(ValueError):
+    pass
+
+
 async def write_interview_script_plan(
     skeleton: ScriptPlan,
     context: HydratedInterviewContext,
@@ -60,7 +72,12 @@ async def write_interview_script_plan(
 
     # 1. Render system and user prompts
     prompt_vars = context.to_generation_prompt_vars()
-    prompt_vars["skeleton_json"] = skeleton.model_dump_json(indent=2)
+    outline = skeleton.model_dump()
+    for slot in outline["slots"]:
+        if slot["stage"] in {"technical", "background"}:
+            for field in ("question_text", "anchor_alt_question", "followup_probes", "structured_probes", "escalation_question"):
+                slot.pop(field, None)
+    prompt_vars["skeleton_json"] = json.dumps(outline)
 
     system_prompt = render_prompt("interview/plan_generation_system")
     user_prompt = render_prompt("interview/plan_generation_user", **prompt_vars)
@@ -84,7 +101,7 @@ async def write_interview_script_plan(
             parsed_json, call_metrics = await director.stream_decision_with_ack_first(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                max_output_tokens=1500,
+                max_output_tokens=4096, request_timeout=60.0,
                 temperature=0.3,
                 model_id=metrics["model_name"],
             )
@@ -94,10 +111,7 @@ async def write_interview_script_plan(
                 "provider": call_metrics.get("provider", "bedrock"),
             })
         except Exception as llm_err:
-            logger.error("LLM plan generation failed: %s. Falling back to skeleton.", llm_err)
-            metrics["fallback_used"] = True
-            metrics["fallback_reason"] = f"llm_error: {str(llm_err)[:60]}"
-            return skeleton, metrics
+            raise PlanPreparationError("Question generation is unavailable. Retry interview preparation.") from llm_err
 
     # 3. Apply and Validate Slots
     plan_to_validate, val_errors = _build_candidate_plan_from_raw(skeleton, raw_output)
@@ -108,11 +122,12 @@ async def write_interview_script_plan(
         metrics["repair_attempted"] = True
         repair_user = render_prompt(
             "interview/plan_repair",
-            skeleton_json=skeleton.model_dump_json(indent=2),
+            skeleton_json=prompt_vars["skeleton_json"],
             malformed_output=json.dumps(raw_output, indent=2),
             validation_errors="\n".join(f"- {e}" for e in val_errors),
         )
 
+        repair_user = user_prompt + "\n\n" + repair_user
         repaired_output: Optional[Dict[str, Any]] = None
         if llm_fn:
             try:
@@ -130,7 +145,7 @@ async def write_interview_script_plan(
                 repaired_json, _ = await director.stream_decision_with_ack_first(
                     system_prompt=system_prompt,
                     user_prompt=repair_user,
-                    max_output_tokens=1500,
+                    max_output_tokens=4096, request_timeout=60.0,
                     temperature=0.2,
                     model_id=metrics["model_name"],
                 )
@@ -143,12 +158,9 @@ async def write_interview_script_plan(
 
     # 5. Check if candidate plan passed
     if val_errors:
-        logger.warning("Plan repair failed validation (%s). Using deterministic skeleton fallback.", val_errors)
-        metrics["fallback_used"] = True
-        metrics["validation_passed"] = False
-        metrics["fallback_reason"] = "validation_failure_post_repair"
-        return skeleton, metrics
+        raise PlanPreparationError("A complete candidate-specific plan could not be generated. Retry preparation.")
 
+    plan_to_validate.prompt_version = PLAN_VERSION
     metrics["validation_passed"] = True
     plan_to_validate.model = metrics["model_name"]
     return plan_to_validate, metrics
@@ -179,13 +191,17 @@ def _build_candidate_plan_from_raw(
             errors.append(f"Unknown or missing slot id: '{s_id}'")
             continue
 
+        if s_id in seen_ids:
+            errors.append(f"Duplicate slot {s_id}")
+            continue
         seen_ids.add(s_id)
         skel_slot = skel_map[s_id]
-        new_text = (item.get("text") or item.get("question_text") or "").strip()
+        value = item.get("text") or item.get("question_text")
+        new_text = value.strip() if isinstance(value, str) else ""
 
-        # If LLM returned empty or too short text, use skeleton seed
         if not new_text or len(new_text.split()) < 3:
-            new_text = skel_slot.question_text
+            errors.append(f"Missing generated wording for {s_id}")
+            continue
 
         # Validate no rubric leakage in question text
         lower_text = new_text.lower()
@@ -195,7 +211,8 @@ def _build_candidate_plan_from_raw(
         # Create updated slot preserving all skeleton metadata
         updated_slot = skel_slot.model_copy(update={
             "question_text": new_text,
-            "source": "llm",
+            "source": "llm", "followup_probes": [], "structured_probes": [],
+            "escalation_question": None, "anchor_alt_question": None,
             "source_refs": list(item.get("source_refs") or skel_slot.source_refs),
         })
         updated_slots.append(updated_slot)
@@ -203,13 +220,16 @@ def _build_candidate_plan_from_raw(
     # Check for missing slots
     for skel_id, skel_slot in skel_map.items():
         if skel_id not in seen_ids:
-            # Seed missing slots from skeleton
-            updated_slots.append(skel_slot)
+            errors.append(f"Missing generated slot {skel_id}")
 
     # Sort slots according to original skeleton order
     skel_order = [s.id for s in skeleton.slots]
     slot_lookup = {s.id: s for s in updated_slots}
     final_slots = [slot_lookup[sid] for sid in skel_order if sid in slot_lookup]
+
+    for slot in final_slots:
+        if slot.kind == "anchor_alt" and slot.parent_question_id in slot_lookup:
+            slot_lookup[slot.parent_question_id].anchor_alt_question = slot.question_text
 
     candidate_plan = skeleton.model_copy(update={
         "slots": final_slots,
@@ -242,7 +262,7 @@ async def generate_or_load_script_plan(
     if session_id:
         sess_stmt = (
             select(InterviewSession)
-            .where(InterviewSession.id == session_id)
+            .where(InterviewSession.id == session_id, InterviewSession.application_id == application_id)
             .options(
                 selectinload(InterviewSession.questions),
                 selectinload(InterviewSession.blueprint),
@@ -250,9 +270,11 @@ async def generate_or_load_script_plan(
         )
         sess_res = await db.execute(sess_stmt)
         session = sess_res.scalar_one_or_none()
-        if session and session.runtime_state and isinstance(session.runtime_state, dict):
+        if session is None:
+            raise ValueError("Session does not belong to this application")
+        if session.runtime_state and isinstance(session.runtime_state, dict):
             pinned = session.runtime_state.get("script_plan")
-            if pinned and not force_regenerate:
+            if is_candidate_plan(pinned, application_id) and not force_regenerate:
                 try:
                     return ScriptPlan.model_validate(pinned)
                 except Exception as e:
@@ -260,6 +282,9 @@ async def generate_or_load_script_plan(
 
     # 3. Hydrate context from real database models
     context = await hydrate_interview_context(db, application.job_id, application_id)
+
+    if not any((context.resume_raw_summary, context.resume_projects, context.resume_work_experience, context.resume_skills, context.resume_education)):
+        raise PlanPreparationError("A readable résumé is required before interview preparation.")
 
     # 4. Deterministic skeleton
     skeleton = build_plan_skeleton(context)
@@ -278,7 +303,7 @@ async def generate_or_load_script_plan(
         existing_run = (await db.execute(run_stmt)).scalars().first()
         if existing_run and existing_run.token_usage_json and isinstance(existing_run.token_usage_json, dict):
             saved_plan = existing_run.token_usage_json.get("script_plan")
-            if saved_plan:
+            if is_candidate_plan(saved_plan, application_id):
                 try:
                     cached_plan = ScriptPlan.model_validate(saved_plan)
                     if session:
@@ -390,7 +415,7 @@ async def ensure_session_script_plan(
         return None
     if not force_regenerate and session.runtime_state and isinstance(session.runtime_state, dict):
         pinned = session.runtime_state.get("script_plan")
-        if pinned:
+        if is_candidate_plan(pinned, session.application_id):
             try:
                 plan = ScriptPlan.model_validate(pinned)
                 q_stmt = select(InterviewQuestion).where(InterviewQuestion.session_id == session.id)

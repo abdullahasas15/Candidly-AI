@@ -3529,9 +3529,7 @@ def validate_and_apply_decision(
             word_overlap = len(set(orig_words).intersection(fol_words))
 
             if is_meta or word_overlap < 3 or not question_text:
-                overlap_sample = orig_words[:3] if len(orig_words) >= 3 else orig_words
-                kw_str = " ".join(overlap_sample)
-                question_text = f"Could you explain your experience with {kw_str}?"
+                question_text = curr_text
 
             if not question_text.lower().startswith("let's come back to it"):
                 question_text = f"Let's come back to it. {question_text}"
@@ -3732,7 +3730,7 @@ def validate_and_apply_decision(
                     action = "new_topic"
                     question_text = ""
             elif (
-                count_words(answer) < 15
+                not has_plan and count_words(answer) < 15
                 and not state.clarify_used_per_skill.get(curr_skill, False)
                 and followups_used < 2
                 and time_left >= 60000

@@ -17,14 +17,20 @@ async def test_recruiter_and_student_interview_workflow(monkeypatch):
     client = TestClient(app)
     monkeypatch.setenv("INTERVIEW_EVALUATION_ENABLED", "false")
 
-    async def use_plan_skeleton(*args, **kwargs):
-        return None
+    generation_available = False
+
+    async def generate_test_questions(system_prompt, user_prompt):
+        if not generation_available:
+            return None
+        import json
+        outline = json.loads(user_prompt.split("=== PLAN SKELETON (SLOTS TO COMPLETE) ===")[1].split("=== CONSTRAINTS ===")[0])
+        return {"slots": [{"id": slot["id"], "text": f"How would you test {slot['kind']} in your Python service?"} for slot in outline["slots"]]}
 
     # Keep the production plan writer and replace only its external model call.
     original_ensure = plan_writer.ensure_session_script_plan
 
     async def ensure_offline(db, session, **kwargs):
-        return await original_ensure(db, session, llm_fn=use_plan_skeleton, **kwargs)
+        return await original_ensure(db, session, llm_fn=generate_test_questions, **kwargs)
 
     monkeypatch.setattr(plan_writer, "ensure_session_script_plan", ensure_offline)
 
@@ -88,6 +94,11 @@ async def test_recruiter_and_student_interview_workflow(monkeypatch):
     assert resumed.status_code == 200, resumed.text
     submitted = client.patch(f"/api/applications/{app_id}/submit", headers=student, json={})
     assert submitted.status_code == 200, submitted.text
+    failed = client.get("/api/candidate/applications", headers=student).json()[0]
+    assert failed["interview_generation_status"] == "failed" and not failed["interview_ready"]
+    assert client.get(f"/api/applications/{app_id}/interview-session", headers=student).status_code == 409
+    generation_available = True
+    assert client.post(f"/api/applications/{app_id}/interview-generation", headers=student).status_code == 202
     ready = client.get("/api/candidate/applications", headers=student).json()[0]
     assert ready["interview_ready"] and ready["interview_generation_status"] == "succeeded"
     session = client.get(f"/api/applications/{app_id}/interview-session", headers=student)

@@ -189,8 +189,9 @@ def validate_selector_output(output: SelectorOutput, input_data: SelectorInput) 
 
     elif output.decision == "CLARIFY_OR_REPEAT":
         if not output.clarify_text:
-            cur_text = input_data.current_question.get("text") or "Could you clarify that?"
-            output.clarify_text = f"Could you clarify your answer regarding that?"
+            output.clarify_text = input_data.current_question.get("text")
+            if not output.clarify_text:
+                errors.append("No generated question to repeat")
 
     elif output.decision == "SWAP_QUESTION":
         # The conductor resolves the authoritative alternative wording from the
@@ -425,6 +426,7 @@ async def select_next_interview_action(
         and answer_words >= 15
         and input_data.followups_remaining > 0
         and (input_data.remaining_time_mins or 0) > 2.0
+        and (input_data.escalation_question or input_data.optional_prepared_followups)
         and not candidate_output.follow_up_question
     ):
         grounded = None
@@ -435,7 +437,7 @@ async def select_next_interview_action(
                 grounded = probe["text"]
                 break
         if not grounded:
-            grounded = "Can you take that one level deeper — the trade-offs or failure cases?"
+            return candidate_output, metrics
         candidate_output = SelectorOutput(
             decision="FOLLOW_UP",
             follow_up_question=grounded,
@@ -476,25 +478,6 @@ def _generate_plan_aware_fallback(input_data: SelectorInput, reason: str = "fall
             ),
             fallback_metrics,
         )
-
-    # When the provider fails, a prepared, on-topic probe can still build on
-    # the answer. Keep the existing skill budget and avoid repeating a prompt.
-    if ("FOLLOW_UP" in input_data.allowed_actions and input_data.followups_remaining > 0
-            and input_data.remaining_time_mins > 1 and input_data.current_question.get("stage") == "technical"):
-        asked = {str(turn.get("question", "")).strip().casefold() for turn in input_data.past_two_turns}
-        asked.add(str(input_data.current_question.get("text", "")).strip().casefold())
-        common_words = {"that", "this", "with", "what", "which", "your", "would", "have", "from", "about",
-                        "could", "were", "when", "them", "there", "then", "they", "because", "project"}
-        terms = set(re.findall(r"[a-z0-9+#]{4,}", input_data.candidate_answer.lower())) - common_words
-        best_text, best_overlap = "", 0
-        for probe in input_data.optional_prepared_followups:
-            text = str(probe.get("text") or "").strip()
-            overlap = len(terms.intersection(re.findall(r"[a-z0-9+#]{4,}", text.lower())))
-            if text.casefold() not in asked and overlap > best_overlap:
-                best_text, best_overlap = text, overlap
-        if best_text:
-            return SelectorOutput(decision="FOLLOW_UP", follow_up_question=best_text, reason_code="depth_probe",
-                                  rationale="Prepared probe matches the committed answer"), fallback_metrics
 
     if next_q and input_data.remaining_time_mins > 1.0:
         out = SelectorOutput(

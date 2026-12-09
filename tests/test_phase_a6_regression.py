@@ -196,11 +196,17 @@ async def test_generate_or_load_script_plan_persistence_and_idempotency():
         app = JobApplication(job_id=job.id, full_name="Idem Jane", email="i@example.com",
                              self_reported_experience_years=1.0)
         db.add(app)
+        await db.flush()
+        from backend.app.models import CandidateResume
+        db.add(CandidateResume(application_id=app.id, original_file_name="resume.txt", file_type="txt",
+                               file_size_bytes=15, parsed_text="Python services", parsing_status="success"))
         await db.commit()
         app_id = app.id
 
     async def llm_fn(system_prompt=None, user_prompt=None):
-        return None
+        import json
+        outline = json.loads(user_prompt.split("=== PLAN SKELETON (SLOTS TO COMPLETE) ===")[1].split("=== CONSTRAINTS ===")[0])
+        return {"slots": [{"id": slot["id"], "text": f"How did you use Python for {slot['kind']}?"} for slot in outline["slots"]]}
 
     async with AsyncSessionLocal() as db:
         plan1 = await generate_or_load_script_plan(db=db, application_id=app_id, llm_fn=llm_fn)

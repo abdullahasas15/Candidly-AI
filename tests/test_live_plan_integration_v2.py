@@ -107,17 +107,15 @@ def test_writer_rewords_slots_with_strict_alignment():
     assert all("PERSONALIZED:" in s.question_text for s in plan.slots)
 
 
-def test_writer_falls_back_to_skeleton_on_garbage():
+def test_writer_rejects_incomplete_plan_after_repair():
     ctx = _ctx_with_resume()
     skeleton = build_plan_skeleton(ctx)
 
     async def llm_fn(system_prompt=None, user_prompt=None):
         return {"slots": [{"id": "bogus", "text": "???"}]}
 
-    plan, metrics = asyncio.run(write_interview_script_plan(skeleton, ctx, llm_fn=llm_fn))
-    # Repair fails alignment -> deterministic skeleton
-    assert metrics["fallback_used"] is True
-    assert [s.question_text for s in plan.slots] == [s.question_text for s in skeleton.slots]
+    with pytest.raises(ValueError, match="candidate-specific plan"):
+        asyncio.run(write_interview_script_plan(skeleton, ctx, llm_fn=llm_fn))
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +144,9 @@ async def test_generate_or_load_script_plan_creates_valid_plan():
         app_id = app.id
 
     async def llm_fn(system_prompt=None, user_prompt=None):
-        return None  # force skeleton fallback determinism
+        import json
+        outline = json.loads(user_prompt.split("=== PLAN SKELETON (SLOTS TO COMPLETE) ===")[1].split("=== CONSTRAINTS ===")[0])
+        return {"slots": [{"id": slot["id"], "text": f"How would you test {slot['kind']} in your Python service?"} for slot in outline["slots"]]}
 
     async with AsyncSessionLocal() as db:
         plan = await generate_or_load_script_plan(db=db, application_id=app_id, llm_fn=llm_fn)
