@@ -1,12 +1,14 @@
 import os
+from contextlib import asynccontextmanager
+from sqlalchemy import text
+from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
 
-# Database URL with URL-encoded database name "Candidly AI"
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+asyncpg://postgres:12qw@localhost:5432/Candidly AI"
-)
+from dotenv import load_dotenv
+
+load_dotenv()
+DATABASE_URL = os.environ["DATABASE_URL"]
 
 engine = create_async_engine(
     DATABASE_URL,
@@ -32,3 +34,20 @@ async def get_db():
             yield session
         finally:
             await session.close()
+
+# A live interview owns one dedicated connection. Closing that connection also
+# releases the lock after a worker crash, without exhausting the request pool.
+_ownership_engine = create_async_engine(DATABASE_URL, poolclass=NullPool)
+
+
+async def try_transaction_lock(connection, resource: str) -> bool:
+    return bool(await connection.scalar(
+        text("SELECT pg_try_advisory_xact_lock(hashtextextended(:resource, 0))"),
+        {"resource": resource},
+    ))
+
+
+@asynccontextmanager
+async def resource_lease(resource: str):
+    async with _ownership_engine.begin() as connection:
+        yield await try_transaction_lock(connection, resource)

@@ -87,80 +87,11 @@ export default function LiveInterviewRoom({
   // A new question text arrives from the server BEFORE its audio does. Hold it
   // back until the interviewer actually starts speaking (TTSStarted / playback)
   // so the candidate reads along with the voice instead of ahead of it.
-  const [captionRevealed, setCaptionRevealed] = useState(true);
   const currentBotCaptionRef = useRef(currentBotCaption);
-  useEffect(() => {
-    currentBotCaptionRef.current = currentBotCaption;
-  }, [currentBotCaption]);
-
-  // Dynamic Word/Token Streaming for Question Display
-  const [streamedBotCaption, setStreamedBotCaption] = useState(
-    mockState?.currentBotCaption || 'Preparing your interview environment and audio pipeline...'
-  );
+  const pendingCaptionRef = useRef('');
+  const visibleWordCountRef = useRef(0);
+  const [streamedBotCaption, setStreamedBotCaption] = useState(currentBotCaption);
   const [isStreamingCaption, setIsStreamingCaption] = useState(false);
-  const streamTimerRef = useRef(null);
-
-  useEffect(() => {
-    const isTest = typeof window !== 'undefined' && (import.meta.env?.MODE === 'test' || window.__vitest__);
-    const targetText = captionRevealed ? currentBotCaption : '…';
-
-    if (streamTimerRef.current) {
-      clearInterval(streamTimerRef.current);
-      streamTimerRef.current = null;
-    }
-
-    if (
-      isTest ||
-      !captionRevealed ||
-      !targetText ||
-      targetText === '…' ||
-      targetText === 'Preparing your interview environment and audio pipeline...'
-    ) {
-      setStreamedBotCaption(targetText);
-      setIsStreamingCaption(false);
-      return;
-    }
-
-    // If current streamed text already equals full target, keep it displayed steadily
-    if (streamedBotCaption === targetText) {
-      setIsStreamingCaption(false);
-      return;
-    }
-
-    const words = targetText.split(' ');
-    let currentWordIndex = 0;
-    if (streamedBotCaption && targetText.startsWith(streamedBotCaption) && streamedBotCaption !== '…') {
-      currentWordIndex = streamedBotCaption.trim().split(' ').length;
-    } else {
-      currentWordIndex = 1;
-      setStreamedBotCaption(words.slice(0, 1).join(' '));
-    }
-
-    setIsStreamingCaption(true);
-
-    // Natural speech-synchronized word reveal (~280ms per word) calibrated
-    // to Deepgram Aura's ~150 WPM conversational speaking cadence.
-    streamTimerRef.current = setInterval(() => {
-      currentWordIndex++;
-      if (currentWordIndex >= words.length) {
-        setStreamedBotCaption(targetText);
-        setIsStreamingCaption(false);
-        if (streamTimerRef.current) {
-          clearInterval(streamTimerRef.current);
-          streamTimerRef.current = null;
-        }
-      } else {
-        setStreamedBotCaption(words.slice(0, currentWordIndex).join(' '));
-      }
-    }, 280);
-
-    return () => {
-      if (streamTimerRef.current) {
-        clearInterval(streamTimerRef.current);
-        streamTimerRef.current = null;
-      }
-    };
-  }, [currentBotCaption, captionRevealed]);
   const [previousBotCaption, setPreviousBotCaption] = useState(mockState?.previousBotCaption || '');
   const [candidateLiveTranscript, setCandidateLiveTranscript] = useState(mockState?.candidateLiveTranscript || '');
   const [lastCandidateAnswer, setLastCandidateAnswer] = useState(mockState?.lastCandidateAnswer || '');
@@ -177,6 +108,8 @@ export default function LiveInterviewRoom({
   const stableTimerRef = useRef(null);
   const ttsDoneMapRef = useRef({});
   const bufferDrainedMapRef = useRef({});
+  const captionSpeechIdRef = useRef(null);
+  const lastCompletedSpeechIdRef = useRef(null);
 
   const updateStatus = useCallback((newStatus) => {
     statusRef.current = newStatus;
@@ -198,7 +131,25 @@ export default function LiveInterviewRoom({
     }
   }, []);
 
+  const revealPlayback = useCallback((sid, played = 0, total = 0) => {
+    if (!sid || sid !== captionSpeechIdRef.current || sid === lastCompletedSpeechIdRef.current) return;
+    const words = currentBotCaptionRef.current.trim().split(/\s+/);
+    // With the full PCM length available, follow actual playout. While synthesis
+    // is streaming, estimate word boundaries from samples the browser rendered.
+    const count = total ? Math.ceil(words.length * played / total) : 1 + Math.floor(played / 9600);
+    visibleWordCountRef.current = Math.max(visibleWordCountRef.current, Math.min(words.length, count));
+    setStreamedBotCaption(words.slice(0, visibleWordCountRef.current).join(' '));
+    setIsStreamingCaption(visibleWordCountRef.current < words.length);
+  }, []);
+
   const completePlaybackForSpeech = useCallback((speechId) => {
+    if (currentSpeechIdRef.current && speechId !== currentSpeechIdRef.current) return;
+    if (!speechId || lastCompletedSpeechIdRef.current === speechId) return;
+    lastCompletedSpeechIdRef.current = speechId;
+    if (captionSpeechIdRef.current === speechId) {
+      if (currentBotCaptionRef.current) setStreamedBotCaption(currentBotCaptionRef.current);
+      setIsStreamingCaption(false);
+    }
     updateStatus('listening');
     setBotLevel(0);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -570,7 +521,9 @@ export default function LiveInterviewRoom({
               wsRef.current.send(buffer);
             }
           },
+          onPlaybackProgress: revealPlayback,
           onPlaybackStarted: (speechId) => {
+            revealPlayback(speechId);
             updateStatus('speaking');
             if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
               wsRef.current.send(JSON.stringify({ type: 'playback_started', speech_id: speechId }));
@@ -657,7 +610,7 @@ export default function LiveInterviewRoom({
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       const createdAudioContext = !audioCtxRef.current || audioCtxRef.current.state === 'closed';
       if (createdAudioContext) {
-        audioCtxRef.current = new AudioContextClass({ sampleRate: 24000 });
+        audioCtxRef.current = new AudioContextClass({ latencyHint: 'interactive' });
         // Preflight speaker selection must be applied to the actual playback
         // context, not just stored in the dropdown state.
         if (initialAudioOutputId && typeof audioCtxRef.current.setSinkId === 'function') {
@@ -740,7 +693,9 @@ export default function LiveInterviewRoom({
                 wsRef.current.send(buffer);
               }
             },
+            onPlaybackProgress: revealPlayback,
             onPlaybackStarted: (speechId) => {
+              revealPlayback(speechId);
               updateStatus('speaking');
               if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
                 wsRef.current.send(JSON.stringify({ type: 'playback_started', speech_id: speechId }));
@@ -998,9 +953,13 @@ export default function LiveInterviewRoom({
               handleTerminalCleanup();
             }
           } else if (msg.type === 'TTSError') {
-            // TTS failure recovered: transition out of stuck speaking
+            if (msg.is_ack) return;
+            if (msg.text) {
+              currentBotCaptionRef.current = msg.text;
+              setCurrentBotCaption(msg.text);
+            }
+            // Keep the full prompt visible when synthesis fails.
             updateStatus('listening');
-            setCaptionRevealed(true);
             if (currentBotCaptionRef.current) {
               setStreamedBotCaption(currentBotCaptionRef.current);
             }
@@ -1048,25 +1007,7 @@ export default function LiveInterviewRoom({
 
             // Update captions if question text received
             const displayQ = msg.payload?.display_question || msg.payload?.question_text;
-            if (displayQ) {
-              const newText = displayQ.trim();
-              setCurrentBotCaption((prev) => {
-                if (prev && prev !== newText) {
-                  setPreviousBotCaption(prev);
-                  // Add to transcript drawer
-                  setTranscriptHistory((history) => [
-                    ...history,
-                    { role: 'bot', text: prev, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) },
-                  ]);
-                  // Hold the new question back until its audio starts
-                  setCaptionRevealed(false);
-                  // The previous answer must not linger under the new question
-                  setLastCandidateAnswer('');
-                  setCandidateLiveTranscript('');
-                }
-                return newText;
-              });
-            }
+            if (displayQ) pendingCaptionRef.current = displayQ.trim();
 
             if (msg.payload?.transition_text || msg.payload?.transition) {
               setBotTransitionText((msg.payload.transition_text || msg.payload.transition).trim());
@@ -1087,6 +1028,7 @@ export default function LiveInterviewRoom({
           } else if (msg.type === 'TTSStarted' || msg.type === 'BotSpeechStarted') {
             if (msg.speech_id) {
               currentSpeechIdRef.current = msg.speech_id;
+              captionSpeechIdRef.current = msg.is_ack || msg.is_bridge ? null : msg.speech_id;
               delete bufferDrainedMapRef.current[msg.speech_id];
               delete ttsDoneMapRef.current[msg.speech_id];
             }
@@ -1097,27 +1039,20 @@ export default function LiveInterviewRoom({
             if (!msg.is_ack && !msg.is_bridge) {
               setLastCandidateAnswer('');
               setCandidateLiveTranscript('');
-              // The interviewer's voice is starting: reveal the held question text
-              setCaptionRevealed(true);
-            }
-            if (
-              msg.text &&
-              !msg.is_ack &&
-              (!currentBotCaptionRef.current ||
-                currentBotCaptionRef.current === 'Preparing your interview environment and audio pipeline...')
-            ) {
-              setCurrentBotCaption(msg.text.trim());
+              const text = (msg.text || pendingCaptionRef.current).trim();
+              if (text) {
+                const previous = currentBotCaptionRef.current;
+                if (previous && previous !== text) {
+                  setPreviousBotCaption(previous);
+                  setTranscriptHistory(history => [...history, { role: 'bot', text: previous }]);
+                }
+                currentBotCaptionRef.current = text;
+                setCurrentBotCaption(text);
+                visibleWordCountRef.current = 0;
+              }
             }
           } else if (msg.type === 'TTSDone') {
-            if (streamTimerRef.current) {
-              clearInterval(streamTimerRef.current);
-              streamTimerRef.current = null;
-            }
-            setCaptionRevealed(true);
-            if (currentBotCaptionRef.current) {
-              setStreamedBotCaption(currentBotCaptionRef.current);
-            }
-            setIsStreamingCaption(false);
+            if (msg.speech_id && currentSpeechIdRef.current && msg.speech_id !== currentSpeechIdRef.current) return;
             const sid = msg.speech_id || currentSpeechIdRef.current;
             ttsDoneMapRef.current[sid] = true;
             if (audioPipelineRef.current?.markSpeechDone) {
@@ -1127,15 +1062,7 @@ export default function LiveInterviewRoom({
               completePlaybackForSpeech(sid);
             }
           } else if (msg.type === 'TTSCancelled') {
-            if (streamTimerRef.current) {
-              clearInterval(streamTimerRef.current);
-              streamTimerRef.current = null;
-            }
-            setCaptionRevealed(true);
-            if (currentBotCaptionRef.current) {
-              setStreamedBotCaption(currentBotCaptionRef.current);
-            }
-            setIsStreamingCaption(false);
+            if (msg.speech_id && msg.speech_id !== currentSpeechIdRef.current) return;
             const sid = currentSpeechIdRef.current;
             delete ttsDoneMapRef.current[sid];
             delete bufferDrainedMapRef.current[sid];
@@ -1143,33 +1070,9 @@ export default function LiveInterviewRoom({
               audioPipelineRef.current.flushPlayback();
             }
             updateStatus('listening');
-            // Speech was dropped — still reveal the question text so the
-            // candidate can read it while answering.
-            setCaptionRevealed(true);
+            captionSpeechIdRef.current = null;
+            setIsStreamingCaption(false);
             setBotLevel(0);
-          } else if (msg.type === 'QuestionDelta') {
-            // Live token streaming from the decision LLM: buffer incoming tokens
-            // as target question text. To stay synchronized with Deepgram voice,
-            // hold text reveal until question audio playback begins (TTSStarted
-            // for non-ack), so the candidate reads along with the voice instead
-            // of reading the whole question seconds before voice speaks.
-            if (msg.text) {
-              const t = msg.text.trim();
-              setCurrentBotCaption((prev) => {
-                if (prev && prev !== t && !t.startsWith(prev) && !prev.startsWith(t)) {
-                  // A new question is beginning to stream: hold reveal until TTSStarted
-                  setCaptionRevealed(false);
-                  setLastCandidateAnswer('');
-                  setCandidateLiveTranscript('');
-                }
-                // Deltas are cumulative partials: replace, but never let a
-                // stale frame shrink a longer finalized caption.
-                if (prev && prev.length > t.length) {
-                  return prev;
-                }
-                return t;
-              });
-            }
           } else if (msg.type === 'InterimCaption' || msg.type === 'Update') {
             // Only show interim speech while the candidate is actually being
             // listened to. Late STT frames for the PREVIOUS answer used to
@@ -1182,10 +1085,11 @@ export default function LiveInterviewRoom({
             const answer = msg.text || '';
             setLastCandidateAnswer(answer);
             setCandidateLiveTranscript('');
-            setTranscriptHistory((history) => [
-              ...history,
-              { role: 'candidate', text: answer, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) },
-            ]);
+            const entry = { role: 'candidate', turnId: msg.turn_id, text: answer, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) };
+            setTranscriptHistory((history) => {
+              const exists = msg.turn_id && history.some(item => item.turnId === msg.turn_id);
+              return exists ? history.map(item => item.turnId === msg.turn_id ? entry : item) : [...history, entry];
+            });
           }
         } catch (jsonErr) {
           console.warn('Failed to parse WS JSON message:', jsonErr);
@@ -1313,48 +1217,6 @@ export default function LiveInterviewRoom({
       clientReadySocketRef.current = null;
     };
   }, [clearStartupWatchdog, detachAudioStateListener]);
-
-  // Lightweight integrity monitoring promised in the preflight consent notice:
-  // tab switches, window blur, and paste events are recorded server-side as
-  // timestamps only (audio/video recording stays OFF).
-  useEffect(() => {
-    if (!canonicalSessionId || mockState?.skipConnect) return undefined;
-
-    const postIntegrityEvent = (eventType, details) => {
-      const tokenToUse =
-        token ||
-        localStorage.getItem('candidly-auth-token-candidate') ||
-        localStorage.getItem('candidly-auth-token');
-      fetch(`/api/interview-sessions/${canonicalSessionId}/integrity-events`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(tokenToUse ? { Authorization: `Bearer ${tokenToUse}` } : {}),
-        },
-        body: JSON.stringify({ event_type: eventType, details_json: details }),
-        keepalive: true,
-      }).catch(() => {});
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        postIntegrityEvent('tab_hidden', { at: new Date().toISOString() });
-      } else {
-        postIntegrityEvent('tab_visible', { at: new Date().toISOString() });
-      }
-    };
-    const handleBlur = () => postIntegrityEvent('window_blur', { at: new Date().toISOString() });
-    const handlePaste = () => postIntegrityEvent('paste', { at: new Date().toISOString() });
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('blur', handleBlur);
-    document.addEventListener('paste', handlePaste);
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('blur', handleBlur);
-      document.removeEventListener('paste', handlePaste);
-    };
-  }, [canonicalSessionId, token, mockState?.skipConnect]);
 
   // Resume browser audio after an autoplay/device suspension. This handler is
   // rendered as an explicit room-level prompt so the candidate is never left
@@ -2073,7 +1935,7 @@ export default function LiveInterviewRoom({
             <h2 className="mt-4 text-xl font-semibold text-white">Interview Complete</h2>
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">
               Thank you{candidateName && candidateName !== 'Candidate' ? `, ${candidateName}` : ''}! Your
-              session has been submitted for evaluation. You can safely close this page or return to
+              interview is complete and your answers have been saved. You can safely close this page or return to
               your dashboard now.
             </p>
             <button

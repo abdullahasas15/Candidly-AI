@@ -411,11 +411,12 @@ def build_plan_skeleton(context: HydratedInterviewContext) -> ScriptPlan:
 
         # Fallback anchor text if no blueprint
         if not anchor_text:
-            rubric_l3 = skill.get("rubric_l3") or skill.get("rubric_l4")
-            if rubric_l3:
-                anchor_text = f"In your work with {s_name}, how have you approached {rubric_l3[:60].strip()}?"
+            project = _project_for_skill(skill, skill_order_idx) if resume_projects else None
+            if project:
+                anchor_text = f"Thinking about {project}, where might {s_name} be useful, and why?"
             else:
-                anchor_text = f"Could you walk me through your hands-on experience and architectural approach when working with {s_name}?"
+                anchor_text = f"How would you approach a problem involving {s_name} in this role?"
+            anchor_alt_text = f"What is a simple example of a problem that {s_name} can help solve?"
 
         # Include candidate personalization probes if available
         custom_probe = context.personalization_probes.get(s_name) or (context.personalization_probes.get(s_id) if s_id else None)

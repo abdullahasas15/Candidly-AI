@@ -3,15 +3,16 @@ import { render, screen, act, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import LiveInterviewRoom from '../LiveInterviewRoom';
 
+let audio;
 vi.mock('../audioWorklet', () => ({
-  initAudioPipeline: vi.fn(async () => ({
+  initAudioPipeline: vi.fn(async (options) => { audio = options; return ({
     captureNode: { port: { postMessage: vi.fn() }, connect: vi.fn() },
     playbackNode: { port: { postMessage: vi.fn() }, connect: vi.fn() },
     micSource: { connect: vi.fn() },
     feedPlaybackChunk: vi.fn(),
     markSpeechDone: vi.fn(),
     flushPlayback: vi.fn(),
-  })),
+  }); }),
 }));
 
 class MockWebSocket {
@@ -117,7 +118,10 @@ describe('LiveInterviewRoom Audio-Caption Synchronization', () => {
       });
     });
 
-    // 6. Question is now revealed as audio begins
+    expect(captionEl.textContent).not.toContain('database indexing');
+    act(() => audio.onPlaybackStarted('speech_q_1'));
+    expect(captionEl.textContent).toBe('Can');
+    act(() => audio.onPlaybackProgress('speech_q_1', 36000, 48000));
     expect(captionEl.textContent).toContain('database indexing');
   });
 });

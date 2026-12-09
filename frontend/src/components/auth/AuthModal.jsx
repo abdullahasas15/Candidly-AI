@@ -50,6 +50,8 @@ export default function AuthModal({
     const baseUser = authResponse.user || authResponse;
     const userWithToken = token ? { ...baseUser, access_token: token } : baseUser;
     if (token) {
+      localStorage.removeItem('candidly-auth-token-candidate');
+      localStorage.removeItem('candidly-auth-token-recruiter');
       localStorage.setItem('candidly-auth-token', token);
       if (userWithToken?.role) {
         localStorage.setItem(`candidly-auth-token-${userWithToken.role}`, token);

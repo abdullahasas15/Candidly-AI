@@ -255,6 +255,7 @@ describe('LiveInterviewRoom Component', () => {
       }
     });
 
+    act(() => capturedAudioOptions.onPlaybackProgress('speech_reveal_1', 48000, 48000));
     expect(screen.getByText(/SPEAKING/i)).toBeInTheDocument();
     expect(
       screen.getByText('How do you design a high-throughput event streaming pipeline?')
@@ -359,6 +360,7 @@ describe('LiveInterviewRoom Component', () => {
       }
     });
 
+    act(() => capturedAudioOptions.onPlaybackProgress('speech_greet_1', 48000, 48000));
     expect(screen.queryByTestId('ready-gate-button')).not.toBeInTheDocument();
     expect(screen.getByTestId('current-bot-caption')).toHaveTextContent(/Hi, I’m your interviewer/i);
   });
@@ -1378,6 +1380,7 @@ describe('LiveInterviewRoom Component', () => {
         });
       });
 
+      act(() => capturedAudioOptions.onPlaybackProgress('speech_q_1', 48000, 48000));
       // Now incoming fast ack speech
       act(() => {
         ws.onmessage({
@@ -1424,6 +1427,7 @@ describe('LiveInterviewRoom Component', () => {
         });
       });
 
+      act(() => capturedAudioOptions.onPlaybackProgress('normal_105', 48000, 48000));
       expect(screen.getByTestId('current-bot-caption')).toHaveTextContent('What is idempotency?');
 
       act(() => {
@@ -1431,6 +1435,7 @@ describe('LiveInterviewRoom Component', () => {
           data: JSON.stringify({ type: 'TTSDone', speech_id: 'normal_105' }),
         });
         capturedAudioOptions.onPlaybackDrained('normal_105');
+        capturedAudioOptions.onPlaybackEnded('normal_105');
       });
 
       const endedCalls = ws.send.mock.calls.filter(([arg]) => {

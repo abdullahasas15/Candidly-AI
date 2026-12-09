@@ -618,6 +618,8 @@ def validate_section_dict(
     issues.extend(check_competency_relevance(skill_name, exp_texts, section_index))
 
     questions = section.get("questions") or []
+    if not questions:
+        return issues
     anchors = [
         q for q in questions
         if (q.get("question_role") if isinstance(q, dict) else getattr(q, "question_role", None)) == "anchor"

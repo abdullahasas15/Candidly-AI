@@ -259,9 +259,10 @@ def test_intro_to_anchor_regression_10_runs():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_finalize_session_is_idempotent_and_schedules_evaluation():
+async def test_finalize_session_is_idempotent_and_schedules_evaluation(monkeypatch):
     """finalize_interview_session completes an in-progress session exactly once
     and schedules the evaluation exactly once."""
+    monkeypatch.setenv("INTERVIEW_EVALUATION_ENABLED", "true")
     from backend.app.services.interview_v2.finalizer import finalize_interview_session
 
     async with AsyncSessionLocal() as db:

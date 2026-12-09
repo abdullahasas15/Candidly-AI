@@ -193,10 +193,11 @@ class AuraTTSClient:
                             elif ctrl_type == "Cleared":
                                 break
                             elif ctrl_type == "Error":
-                                logger.error("Aura-2 error message from server: %s", ctrl)
-                                break
+                                raise RuntimeError("Aura reported a synthesis error")
 
                     # If audio was yielded or utterance completed normally, stop retry loop
+                    if first_chunk_received and stream_failed:
+                        raise RuntimeError("Aura disconnected during speech playback")
                     if first_chunk_received or not stream_failed:
                         break
                     logger.warning("Aura-2 produced no audio on attempt %d, retrying...", attempt + 1)

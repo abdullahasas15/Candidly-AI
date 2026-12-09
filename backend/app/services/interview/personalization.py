@@ -17,6 +17,7 @@ Guarantees:
 - Voice writing rules: natural spoken flow, <= 35 words, 1 question mark, no technique naming
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -261,7 +262,7 @@ async def generate_candidate_personalization(
     # Try Gemini Primary
     if GEMINI_CIRCUIT_BREAKER.can_attempt():
         try:
-            from backend.app.services.question_generation.provider import get_gemini_client
+            from backend.app.services.llm_router import get_gemini_client
             from google.genai import types
 
             def _sanitize_schema(value):
@@ -280,8 +281,9 @@ async def generate_candidate_personalization(
             total_keys = max(GEMINI_KEY_MANAGER.key_count, 1)
             for key_attempt in range(total_keys):
                 try:
-                    client = get_gemini_client()
-                    resp = client.models.generate_content(
+                    client = get_gemini_client(candidate_data=True)
+                    resp = await asyncio.to_thread(
+                        client.models.generate_content,
                         model=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash-lite"),
                         contents=user_prompt,
                         config=types.GenerateContentConfig(
@@ -323,7 +325,9 @@ async def generate_candidate_personalization(
                     {"role": "system", "content": PERSONALIZATION_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
                 ]
-                content, bk_model = call_backup_chat_sync(messages=messages, json_mode=True, timeout=30.0)
+                content, bk_model = await asyncio.to_thread(
+                    call_backup_chat_sync, messages=messages, json_mode=True, timeout=30.0
+                )
                 cleaned = content.strip()
                 if cleaned.startswith("```"):
                     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)

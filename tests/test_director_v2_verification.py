@@ -176,11 +176,11 @@ async def test_speak_ack_executes_full_tts_sequence():
     r.client_connected = True
     ws = MagicMock()
     ws.send_json = AsyncMock()
+    ws.send_bytes = AsyncMock()
     r.websocket = ws
     await r._handle_speak_ack(SpeakAck(text="Right.", speech_id="ack_speech_1", token="tok_ack"))
-    # Frames sent: TTSStarted -> BotSpeechStarted (TTSDone/BotSpeechDone follow
-    # the client's playback confirmations, by design)
+    await r.speech_task
     sent = [c.args[0] for c in ws.send_json.await_args_list]
-    types = [m.get("type") for m in sent if isinstance(m, dict)]
-    assert "TTSStarted" in types
-    assert "BotSpeechStarted" in types
+    assert [m["type"] for m in sent if m.get("is_ack")] == ["TTSStarted", "TTSDone"]
+    assert r.queue.empty()  # Await browser playback before releasing the question.
+    r.active_speech_fallback_task.cancel()

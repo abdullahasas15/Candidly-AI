@@ -864,8 +864,8 @@ class ConductorState:
     complete_grace_ms: int = 300
     incomplete_grace_ms: int = 2500
     hard_cap_ms: int = 180000
-    decision_timeout_ms: int = 1500
-    bridge_delay_ms: int = 700
+    decision_timeout_ms: int = 4000
+    bridge_delay_ms: int = 1400
     silence_delay_ms: int = 25000
 
     # Agentic Director Memory & Brief
@@ -924,7 +924,7 @@ class ConductorState:
         data.setdefault("asked_questions_history", [])
         data.setdefault("job_record", {})
         data.setdefault("qa_rounds_used", 0)
-        data.setdefault("decision_timeout_ms", 1500)
+        data.setdefault("decision_timeout_ms", 4000)
         data.setdefault("skill_budgets_ms", {})
         data.setdefault("skill_time_spent_ms", {})
         data.setdefault("current_skill_start_ms", 0)
@@ -948,6 +948,9 @@ class ConductorState:
         data.setdefault("interviewer_brief", "")
         data.setdefault("topic_index", 0)
         data.setdefault("topic_count", 0)
+        for key in ("active_decision_snapshot", "active_speculation_snapshot"):
+            if isinstance(data.get(key), dict):
+                data[key] = DecisionContextSnapshot(**data[key])
         return cls(**data)
 
 
@@ -1824,9 +1827,9 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
         elif hasattr(event.plan, "job_record"):
             new_state.job_record = dict(getattr(event.plan, "job_record", {}) or {})
             if hasattr(event.plan, "decision_timeout_ms"):
-                new_state.decision_timeout_ms = int(getattr(event.plan, "decision_timeout_ms", 1500))
+                new_state.decision_timeout_ms = int(getattr(event.plan, "decision_timeout_ms", 4000))
             if hasattr(event.plan, "bridge_delay_ms"):
-                new_state.bridge_delay_ms = int(getattr(event.plan, "bridge_delay_ms", 700))
+                new_state.bridge_delay_ms = int(getattr(event.plan, "bridge_delay_ms", 1400))
             if hasattr(event.plan, "silence_delay_ms"):
                 new_state.silence_delay_ms = int(getattr(event.plan, "silence_delay_ms", 25000))
 
@@ -2383,7 +2386,7 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
 
     # 5. Bot Audio Started / Done
     if isinstance(event, BotAudioStarted):
-        if event.speech_id and not event.speech_id.startswith("bridge_"):
+        if event.speech_id and event.speech_id == new_state.active_speech_id and not event.speech_id.startswith("bridge_"):
             new_state.bot_audio_started = True
             new_state.phase_before_commit = None
             # Reply audio started: cancel any pending bridge timer immediately
@@ -2398,7 +2401,7 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
             new_state.bot_audio_started = False
             new_state.active_speech_id = None
 
-            # If this was ack speech, record playback end and speak question or schedule 500ms fallback timer
+            # If this was ack speech, release the queued question once playback drains
             if event.speech_id and event.speech_id.startswith("ack_speech_"):
                 new_state.ack_playback_ended_at_ms = event.now_ms
                 if new_state.pending_question_effects:
@@ -2412,10 +2415,8 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
                     effects.extend(pending)
                     return new_state, effects
                 elif new_state.awaiting_decision:
-                    new_state.timer_seq += 1
-                    fb_token = f"ack_fb_{new_state.timer_seq}"
-                    new_state.active_timers["ack_fallback"] = {"at_ms": event.now_ms + 500, "token": new_state.decision_token or fb_token}
-                    effects.append(ScheduleTimer(name="ack_fallback", at_ms=event.now_ms + 500, token=new_state.decision_token or fb_token, delay_ms=500))
+                    # Keep the original deadline. Short acknowledgments must
+                    # not shorten the time available for a grounded question.
                     return new_state, effects
 
             # If this was a silence nudge speech, candidate's original silence clock continues
@@ -2510,6 +2511,10 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
             new_state.is_committed = False
             new_state.bot_speaking = False
             new_state.active_speech_id = None
+            # Reuse the provisional transcript slot. Decision tokens remain
+            # monotonic so a previous model result still cannot be accepted.
+            new_state.turn_counter = max(0, new_state.turn_counter - 1)
+            new_state.pending_question_effects = []
             # Same-turn continuation: restore the committed text so resumed
             # speech merges with it (the commit boundary cleared the buffer to
             # block cross-turn ghosts, but a late TurnStart before
@@ -2759,6 +2764,11 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
             ):
                 return new_state, effects
 
+        if event.decision and event.snapshot:
+            level = event.decision.get("estimated_rubric_level")
+            if level:
+                new_state.estimated_level_per_skill[event.snapshot.skill_name] = level
+
         # Cancel decision_timeout and ack_fallback timers
         if "decision_timeout" in new_state.active_timers:
             effects.append(CancelTimer(name="decision_timeout"))
@@ -2876,57 +2886,23 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
                     effects.extend(commit_effects)
                     return new_state, effects
 
-        # C1. Check Ack Fallback Timer (500ms after ack playback finished with no decision)
-        if "ack_fallback" in new_state.active_timers:
-            timer_info = new_state.active_timers["ack_fallback"]
-            if now_ms >= timer_info["at_ms"] and new_state.awaiting_decision:
-                new_state.active_timers.pop("ack_fallback", None)
-                new_state, fb_effects = validate_and_apply_decision(new_state, None, now_ms)
-                effects.extend(fb_effects)
-                return new_state, effects
+        # A single bounded deadline. Use the same playback sequencing as a
+        # successful decision, including when an acknowledgment is still playing.
+        deadline = new_state.active_timers.get("decision_timeout")
+        if (deadline and new_state.awaiting_decision and new_state.decision_token
+                and now_ms >= deadline["at_ms"]
+                and (not event.token or event.token == deadline["token"])):
+            return step(new_state, DecisionReady(
+                token=new_state.decision_token, decision=None, now_ms=now_ms,
+            ))
 
-        # C2. Check 4s Hard Cap after commit when awaiting decision
-        if new_state.awaiting_decision and new_state.decision_start_ms > 0 and (now_ms - new_state.decision_start_ms) >= 4000:
-            if "decision_timeout" in new_state.active_timers:
-                effects.append(CancelTimer(name="decision_timeout"))
-                new_state.active_timers.pop("decision_timeout", None)
-            if "ack_fallback" in new_state.active_timers:
-                effects.append(CancelTimer(name="ack_fallback"))
-                new_state.active_timers.pop("ack_fallback", None)
-            new_state, fb_effects = validate_and_apply_decision(new_state, None, now_ms)
-            effects.extend(fb_effects)
-            return new_state, effects
-
-        # C3. Check Decision Timeout Timer (1500ms after commit, force deterministic fallback if no ack)
-        if "decision_timeout" in new_state.active_timers:
-            timer_info = new_state.active_timers["decision_timeout"]
-            if (now_ms >= timer_info["at_ms"] or event.token == timer_info.get("token")) and (
-                not event.token or event.token == new_state.decision_token
-            ):
-                new_state.active_timers.pop("decision_timeout", None)
-                # If an ack was already spoken or is speaking, wait for ack_fallback or 4s cap instead
-                ack_already_active = bool(new_state.spoken_ack_token and new_state.spoken_ack_token == new_state.decision_token)
-                if not ack_already_active and new_state.awaiting_decision:
-                    new_state, fb_effects = validate_and_apply_decision(new_state, None, now_ms)
-                    effects.extend(fb_effects)
-                    return new_state, effects
-
-        # Direct token match for stale/targeted Tick
-        if event.token and event.token == new_state.decision_token and new_state.awaiting_decision:
-            if "decision_timeout" in new_state.active_timers:
-                effects.append(CancelTimer(name="decision_timeout"))
-                new_state.active_timers.pop("decision_timeout", None)
-            new_state, fb_effects = validate_and_apply_decision(new_state, None, now_ms)
-            effects.extend(fb_effects)
-            return new_state, effects
-
-        # D. Check Bridge Timer (700ms after commit ONLY IF no ack has started!)
+        # Only fill an actual gap while awaiting a decision.
         if "bridge" in new_state.active_timers:
             timer_info = new_state.active_timers["bridge"]
             if now_ms >= timer_info["at_ms"]:
                 new_state.active_timers.pop("bridge", None)
                 ack_already_started = bool(new_state.spoken_ack_token and new_state.spoken_ack_token == new_state.decision_token)
-                if not new_state.bot_audio_started and not new_state.bridge_played_for_commit and not ack_already_started:
+                if new_state.awaiting_decision and not new_state.bot_audio_started and not new_state.bridge_played_for_commit and not ack_already_started:
                     bridge_text, next_bridge_idx = get_next_bridge(new_state.last_bridge_index)
                     new_state.last_bridge_index = next_bridge_idx
                     new_state.bridge_played_for_commit = True
@@ -3142,7 +3118,7 @@ def _commit_current_turn(state: ConductorState, now_ms: int) -> Tuple[ConductorS
         state.active_decision_snapshot = snapshot
 
         # Decision timeout timer
-        timeout_ms = state.decision_timeout_ms
+        timeout_ms = min(4000, max(1, state.decision_timeout_ms))
         state.active_timers["decision_timeout"] = {"at_ms": now_ms + timeout_ms, "token": dec_token}
         effects.append(ScheduleTimer(name="decision_timeout", at_ms=now_ms + timeout_ms, token=dec_token, delay_ms=timeout_ms))
 
@@ -3219,7 +3195,7 @@ def _commit_current_turn(state: ConductorState, now_ms: int) -> Tuple[ConductorS
         )
         state.active_decision_snapshot = snapshot
 
-        timeout_ms = state.decision_timeout_ms
+        timeout_ms = min(4000, max(1, state.decision_timeout_ms))
         state.active_timers["decision_timeout"] = {"at_ms": now_ms + timeout_ms, "token": dec_token}
         effects.append(ScheduleTimer(name="decision_timeout", at_ms=now_ms + timeout_ms, token=dec_token, delay_ms=timeout_ms))
         effects.append(RequestDecision(

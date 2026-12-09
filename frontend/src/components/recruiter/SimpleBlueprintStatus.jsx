@@ -12,7 +12,7 @@ const getAuthHeaders = (token, contentType) => {
 
 const STAGE_COPY = {
   budgeting: 'Planning the interview time budget…',
-  generating_sections: 'Writing calibrated questions for each competency…',
+  generating_sections: 'Preparing skills and competency rubrics…',
   repair_passes: 'Polishing question quality…',
   batched_llm_review: 'Running a final quality review…',
   saving: 'Saving the interview blueprint…',
@@ -152,11 +152,10 @@ export default function SimpleBlueprintStatus({ job, onReady, onCustomized }) {
           <CheckCircle2 className="w-8 h-8" />
         </div>
         <div className="max-w-lg mx-auto space-y-2">
-          <h3 className="text-lg font-extrabold text-white">Your interview is ready and live</h3>
+          <h3 className="text-lg font-extrabold text-white">Your job is open for applications</h3>
           <p className="text-xs text-zinc-400 leading-relaxed">
-            Questions, rubrics, and time budget were generated for{' '}
-            <span className="text-zinc-200 font-semibold">{job?.job_title}</span> and the job is now
-            accepting candidate applications. No further action needed.
+            Skills, rubrics, and interview time are set for{' '}
+            <span className="text-zinc-200 font-semibold">{job?.job_title}</span>. Each candidate’s questions are prepared after they apply, using their résumé and the job description.
           </p>
         </div>
         <div className="flex items-center justify-center gap-2 flex-wrap">
@@ -179,7 +178,7 @@ export default function SimpleBlueprintStatus({ job, onReady, onCustomized }) {
           className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-400 hover:text-teal-300 underline underline-offset-4"
         >
           <Settings2 className="w-3.5 h-3.5" />
-          Customize questions &amp; rubrics (advanced)
+          Edit competencies and rubrics
         </button>
       </div>
     );

@@ -1,13 +1,4 @@
-"""Turn and Audio Tracing for Candidly Voice Interview Sessions.
-
-Controls:
-- DEBUG_TURN_TRACE: Default ON (1) in development/local mode. Saves structured JSONL
-  and human-readable turn traces in debug/sessions/<session_id>/.
-- DEBUG_AUDIO_CAPTURE: Default ON (1) in development/local mode. Saves raw 16 kHz mono
-  speech segments and bot audio. Automatically deletes captures older than 3 days.
-  Strictly disabled in production.
-"""
-
+"""Optional local timing diagnostics for voice sessions."""
 import json
 import os
 import shutil
@@ -20,22 +11,17 @@ from loguru import logger
 BASE_DEBUG_DIR = Path("debug/sessions")
 
 
+def _local_diagnostic_enabled(name: str) -> bool:
+    production = any(os.getenv(key, "").lower() == "production" for key in ("ENV", "ENVIRONMENT"))
+    return not production and os.getenv(name, "false").lower() in {"true", "1", "yes"}
+
+
 def is_turn_trace_enabled() -> bool:
-    val = os.getenv("DEBUG_TURN_TRACE")
-    if val is None:
-        # Default ON in non-production
-        return os.getenv("ENVIRONMENT", "development").lower() != "production"
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+    return _local_diagnostic_enabled("DEBUG_TURN_TRACE")
 
 
 def is_audio_capture_enabled() -> bool:
-    val = os.getenv("DEBUG_AUDIO_CAPTURE")
-    if os.getenv("ENVIRONMENT", "development").lower() == "production":
-        return False
-    if val is None:
-        # Default ON in non-production
-        return True
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+    return _local_diagnostic_enabled("DEBUG_AUDIO_CAPTURE")
 
 
 def cleanup_old_debug_sessions(max_age_days: int = 3) -> None:
@@ -78,6 +64,15 @@ class SessionTrace:
     def _append_event(self, event_type: str, payload: Dict[str, Any]) -> None:
         if not self.trace_enabled:
             return
+        # Only timing, counters and controlled identifiers belong in diagnostics.
+        payload = {key: value for key, value in payload.items() if key in {
+            "turn_id", "action", "lane", "is_final", "seq", "latency_ms", "word_count",
+            "speech_duration_s", "finalize_ms", "partial_count", "first_caption_ms",
+            "avg_partial_interval_ms", "max_partial_interval_ms", "model", "provider",
+            "degraded", "tokens", "cached", "probability", "is_complete", "silence_s",
+            "candidate_speech_ms", "current_lag_ms", "p95_lag_ms", "max_lag_ms",
+            "input_queue_depth", "dropped_frames", "received_frames",
+        }}
         record = {
             "session_id": self.session_id,
             "timestamp": time.time(),

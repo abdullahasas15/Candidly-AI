@@ -107,7 +107,8 @@ async def test_ws_requires_valid_ticket():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_finalize_exactly_once_with_evaluation_scheduling():
+async def test_finalize_exactly_once_with_evaluation_scheduling(monkeypatch):
+    monkeypatch.setenv("INTERVIEW_EVALUATION_ENABLED", "true")
     from backend.app.services.interview_v2.finalizer import finalize_interview_session
 
     ids = await _seed_job_and_app()

@@ -339,7 +339,7 @@ async def _sync_plan_to_session(
     if not session.runtime_state or not isinstance(session.runtime_state, dict):
         session.runtime_state = {}
 
-    session.runtime_state["script_plan"] = plan.model_dump()
+    session.runtime_state = {**session.runtime_state, "script_plan": plan.model_dump()}
     session.total_questions_planned = len(plan.slots)
     session.duration_planned_mins = plan.duration_minutes
     if not has_in_progress:
@@ -357,7 +357,7 @@ async def _sync_plan_to_session(
                 question_index=slot.index,
                 skill_name=slot.skill_name or (slot.stage.title() if slot.stage else "General"),
                 skill_category="Technical" if slot.stage == "technical" else "Administrative",
-                priority_tier="P0" if slot.is_required else "P1",
+                priority_tier=slot.priority_tier,
                 question_text=slot.question_text,
                 expected_key_points=slot.expected_key_points,
                 follow_up_depth_allowed=slot.follow_up_depth_allowed,

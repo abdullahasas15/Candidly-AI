@@ -477,12 +477,31 @@ def _generate_plan_aware_fallback(input_data: SelectorInput, reason: str = "fall
             fallback_metrics,
         )
 
+    # When the provider fails, a prepared, on-topic probe can still build on
+    # the answer. Keep the existing skill budget and avoid repeating a prompt.
+    if ("FOLLOW_UP" in input_data.allowed_actions and input_data.followups_remaining > 0
+            and input_data.remaining_time_mins > 1 and input_data.current_question.get("stage") == "technical"):
+        asked = {str(turn.get("question", "")).strip().casefold() for turn in input_data.past_two_turns}
+        asked.add(str(input_data.current_question.get("text", "")).strip().casefold())
+        common_words = {"that", "this", "with", "what", "which", "your", "would", "have", "from", "about",
+                        "could", "were", "when", "them", "there", "then", "they", "because", "project"}
+        terms = set(re.findall(r"[a-z0-9+#]{4,}", input_data.candidate_answer.lower())) - common_words
+        best_text, best_overlap = "", 0
+        for probe in input_data.optional_prepared_followups:
+            text = str(probe.get("text") or "").strip()
+            overlap = len(terms.intersection(re.findall(r"[a-z0-9+#]{4,}", text.lower())))
+            if text.casefold() not in asked and overlap > best_overlap:
+                best_text, best_overlap = text, overlap
+        if best_text:
+            return SelectorOutput(decision="FOLLOW_UP", follow_up_question=best_text, reason_code="depth_probe",
+                                  rationale="Prepared probe matches the committed answer"), fallback_metrics
+
     if next_q and input_data.remaining_time_mins > 1.0:
         out = SelectorOutput(
             decision="ADVANCE",
             planned_question_id=next_q.get("id"),
-            ack="Understood.",
-            bridge="Moving forward.",
+            ack="",
+            bridge="",
             reason_code="planned_next",
             rationale="Deterministic fallback advance to next planned question",
             confidence=0.5,

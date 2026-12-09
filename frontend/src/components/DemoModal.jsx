@@ -3,18 +3,35 @@ import { X, CheckCircle2, ArrowRight, ShieldCheck, Mail, Building, User, Sparkle
 
 export default function DemoModal({ isOpen, onClose }) {
   const [submitted, setSubmitted] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
   const [formData, setFormData] = useState({
     name: '',
     workEmail: '',
     company: '',
-    roleVolume: '50-200 interviews/month',
+    roleVolume: '50-200',
   });
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    setSubmitted(true);
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    if (sending) return;
+    setSending(true);
+    setError('');
+    try {
+      const result = await fetch('/api/demo-requests', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: formData.name, work_email: formData.workEmail,
+          company: formData.company, monthly_volume: formData.roleVolume }),
+      });
+      if (!result.ok) throw new Error();
+      setSubmitted(true);
+    } catch {
+      setError('Your request could not be saved. Please check your details and try again.');
+    } finally {
+      setSending(false);
+    }
   };
 
   const handleReset = () => {
@@ -43,7 +60,7 @@ export default function DemoModal({ isOpen, onClose }) {
               Walkthrough Requested
             </h3>
             <p className="text-sm text-zinc-300 max-w-sm mx-auto leading-relaxed">
-              Thank you, {formData.name || 'there'}. An enterprise onboarding specialist will prepare a customized rubric demonstration for {formData.company || 'your team'} within 2 business hours.
+              Thank you, {formData.name || 'there'}. Your demo request for {formData.company || 'your team'} has been received.
             </p>
             <div className="pt-4">
               <button
@@ -137,9 +154,10 @@ export default function DemoModal({ isOpen, onClose }) {
                 </select>
               </div>
 
+              {error && <p role="alert">{error}</p>}
               <div className="pt-2">
                 <button
-                  type="submit"
+                  type="submit" disabled={sending}
                   className="w-full py-3 rounded-lg font-semibold text-xs text-black bg-teal-500 hover:bg-teal-400 transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-lg shadow-teal-500/20"
                 >
                   <span>Submit Demo Request</span>

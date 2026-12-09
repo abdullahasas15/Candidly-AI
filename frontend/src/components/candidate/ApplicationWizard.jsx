@@ -1,7 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   X, UploadCloud, CheckCircle2, AlertTriangle, ArrowRight, ArrowLeft,
-  FileText, Sparkles, Camera, CameraOff, RefreshCw, User, Briefcase,
+  FileText, Sparkles, RefreshCw, User, Briefcase,
   DollarSign, ShieldCheck, Trash2, Plus, HelpCircle, Eye, Check,
   GraduationCap, Award, FolderGit2, Code2
 } from 'lucide-react';
@@ -78,15 +78,6 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
     expected_salary_currency: job.salary_currency || 'USD'
   });
 
-  // Step 5: Webcam ID Verification
-  const [cameraStream, setCameraStream] = useState(null);
-  const [liveSnapshot, setLiveSnapshot] = useState(null);
-  const [govIdFile, setGovIdFile] = useState(null);
-  const [govIdPreview, setGovIdPreview] = useState(null);
-  const [cameraError, setCameraError] = useState(null);
-  const videoRef = useRef(null);
-  const canvasRef = useRef(null);
-
   // Discrepancy flags received from backend
   const [discrepancyFlags, setDiscrepancyFlags] = useState([]);
   const [submittedSuccessfully, setSubmittedSuccessfully] = useState(false);
@@ -101,15 +92,6 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
       ...(token ? { Authorization: `Bearer ${token}` } : {})
     };
   };
-
-  // Clean up camera stream when modal closes or changes
-  useEffect(() => {
-    return () => {
-      if (cameraStream) {
-        cameraStream.getTracks().forEach((t) => t.stop());
-      }
-    };
-  }, [cameraStream]);
 
   // -------------------------------------------------------------
   // STEP 1 -> STEP 2: Create initial Draft Application in Backend
@@ -545,96 +527,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
   };
 
   // -------------------------------------------------------------
-  // STEP 5: Live Webcam Media Stream & Snapshot Capture
-  // -------------------------------------------------------------
-  const startWebcam = async () => {
-    setCameraError(null);
-    try {
-      if (cameraStream) {
-        cameraStream.getTracks().forEach((t) => t.stop());
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-        audio: false
-      });
-      setCameraStream(stream);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.play();
-      }
-    } catch (err) {
-      setCameraError('Unable to access camera. Please allow camera permissions in your browser.');
-    }
-  };
-
-  const stopWebcam = () => {
-    if (cameraStream) {
-      cameraStream.getTracks().forEach((t) => t.stop());
-      setCameraStream(null);
-    }
-  };
-
-  const captureSnapshot = () => {
-    if (!videoRef.current || !canvasRef.current) return;
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-    setLiveSnapshot(dataUrl);
-    stopWebcam();
-  };
-
-  const retakeSnapshot = () => {
-    setLiveSnapshot(null);
-    startWebcam();
-  };
-
-  const handleGovIdSelect = (file) => {
-    if (!file) return;
-    setGovIdFile(file);
-    const reader = new FileReader();
-    reader.onload = (e) => setGovIdPreview(e.target.result);
-    reader.readAsDataURL(file);
-  };
-
-  const handleSaveVerification = async () => {
-    if (!liveSnapshot) {
-      setErrorMessage('A live webcam photo snapshot is required for identity verification.');
-      return;
-    }
-
-    setSubmitting(true);
-    setErrorMessage(null);
-    try {
-      const payload = {
-        live_photo: liveSnapshot,
-        government_id: govIdPreview || null
-      };
-
-      const res = await fetch(`/api/applications/${applicationId}/verification`, {
-        method: 'POST',
-        headers: getAuthHeaders(true),
-        body: JSON.stringify(payload)
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || 'Failed to save identity verification');
-      }
-
-      setCurrentStep(6);
-    } catch (err) {
-      setErrorMessage(err.message);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  // -------------------------------------------------------------
-  // STEP 6: Final Submission
+  // STEP 5: Final Submission
   // -------------------------------------------------------------
   const handleFinalSubmit = async () => {
     const missingRequired = (job.custom_questions || []).filter(
@@ -693,8 +586,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
     { num: 2, label: 'Resume Ingestion' },
     { num: 3, label: 'Resume Review' },
     { num: 4, label: 'Fit & Compensation' },
-    { num: 5, label: 'Live ID Verification' },
-    { num: 6, label: 'Review & Submit' }
+    { num: 5, label: 'Review & Submit' }
   ];
 
   return (
@@ -802,7 +694,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
               <div className="p-4 rounded-2xl bg-teal-500/10 border border-teal-500/20 text-left space-y-1.5">
                 <div className="font-bold text-white">What Happens Next:</div>
                 <p className="text-teal-300 text-[11px]">
-                  Your career profile and live ID verification have been calibrated into the recruiter's candidate queue. You can now launch your AI voice evaluation directly from your dashboard.
+                  Your application has been submitted. Open your dashboard to start the voice interview when it is ready.
                 </p>
               </div>
 
@@ -828,7 +720,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
                       Step 1: Confirm Your Candidate Profile
                     </h3>
                     <p className="text-zinc-400">
-                      Provide your primary contact coordinates for interview scheduling and identity verification.
+                      Enter your contact details for this application.
                     </p>
                   </div>
 
@@ -1817,13 +1709,10 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setCurrentStep(5);
-                        startWebcam();
-                      }}
+                      onClick={() => setCurrentStep(5)}
                       className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-black font-semibold font-bold text-xs shadow-md shadow-teal-500/10 transition-all"
                     >
-                      <span>Continue to Live ID Verification</span>
+                      <span>Review application</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
@@ -1831,161 +1720,13 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
               )}
 
               {/* ========================================================= */}
-              {/* STEP 5: Live Webcam ID Verification */}
+              {/* STEP 5: Final Review & Confirmation */}
               {/* ========================================================= */}
               {currentStep === 5 && (
                 <div className="space-y-6">
                   <div className="space-y-1">
                     <h3 className="text-sm font-bold text-white">
-                      Step 5: Live Identity Verification & Proctoring Baseline
-                    </h3>
-                    <p className="text-zinc-400">
-                      Take a real-time webcam photo snapshot to establish your biometric interview baseline.
-                    </p>
-                  </div>
-
-                  {cameraError && (
-                    <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      <span>{cameraError}</span>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {/* Live Webcam Box */}
-                    <div className="space-y-3">
-                      <div className="text-xs font-bold text-zinc-300 flex items-center justify-between">
-                        <span>Webcam Snapshot</span>
-                        {liveSnapshot && (
-                          <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Captured
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="relative aspect-video rounded-2xl bg-slate-950 overflow-hidden flex items-center justify-center border border-slate-800">
-                        {liveSnapshot ? (
-                          <img
-                            src={liveSnapshot}
-                            alt="Live snapshot preview"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <video
-                            ref={videoRef}
-                            autoPlay
-                            playsInline
-                            muted
-                            className="w-full h-full object-cover"
-                          />
-                        )}
-
-                        <canvas ref={canvasRef} className="hidden" />
-                      </div>
-
-                      <div className="flex gap-2">
-                        {liveSnapshot ? (
-                          <button
-                            type="button"
-                            onClick={retakeSnapshot}
-                            className="flex-1 py-2 px-3 rounded-xl border border-white/[0.12] text-xs font-bold text-zinc-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            Retake Photo
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={captureSnapshot}
-                            className="flex-1 py-2.5 px-3 rounded-xl bg-teal-500 hover:bg-teal-400 text-black font-semibold text-xs font-bold shadow-md shadow-teal-500/10 flex items-center justify-center gap-2"
-                          >
-                            <Camera className="w-4 h-4" />
-                            <span>Capture Photo Snapshot</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Government ID Document (Optional) */}
-                    <div className="space-y-3">
-                      <div className="text-xs font-bold text-zinc-300 flex items-center justify-between">
-                        <span>Government ID (Optional)</span>
-                        <span className="text-[10px] text-slate-400 font-normal">Passport / Driver's License</span>
-                      </div>
-
-                      <div className="aspect-video rounded-2xl border-2 border-dashed border-white/[0.12] flex flex-col items-center justify-center p-4 text-center bg-[#0A0A0B]/40 relative overflow-hidden">
-                        {govIdPreview ? (
-                          <img src={govIdPreview} alt="Gov ID preview" className="w-full h-full object-contain" />
-                        ) : (
-                          <div className="space-y-2">
-                            <ShieldCheck className="w-8 h-8 text-slate-400 mx-auto" />
-                            <div className="text-[11px] text-slate-500">
-                              Upload a photo of your ID for accelerated verification
-                            </div>
-                            <label className="inline-block px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-white/[0.12] text-xs font-bold text-teal-400 cursor-pointer hover:bg-slate-50">
-                              <span>Choose ID File</span>
-                              <input
-                                type="file"
-                                accept="image/*,.pdf"
-                                className="hidden"
-                                onChange={(e) => {
-                                  if (e.target.files?.[0]) handleGovIdSelect(e.target.files[0]);
-                                }}
-                              />
-                            </label>
-                          </div>
-                        )}
-                      </div>
-
-                      {govIdPreview && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setGovIdFile(null);
-                            setGovIdPreview(null);
-                          }}
-                          className="w-full py-1.5 rounded-lg border border-white/[0.12] text-[11px] text-slate-500 hover:text-rose-600"
-                        >
-                          Remove ID Document
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        stopWebcam();
-                        setCurrentStep(4);
-                      }}
-                      className="px-4 py-2 rounded-xl text-zinc-400 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold"
-                    >
-                      Back
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={!liveSnapshot || submitting}
-                      onClick={handleSaveVerification}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-teal-500 text-black font-semibold hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-teal-500/10 transition-all"
-                    >
-                      {submitting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
-                      <span>Save & Final Review</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* ========================================================= */}
-              {/* STEP 6: Final Review & Confirmation */}
-              {/* ========================================================= */}
-              {currentStep === 6 && (
-                <div className="space-y-6">
-                  <div className="space-y-1">
-                    <h3 className="text-sm font-bold text-white">
-                      Step 6: Review & Confirm Application Submission
+                      Step 5: Review & Confirm Application Submission
                     </h3>
                     <p className="text-zinc-400">
                       Verify your application summary before confirming your entry into the candidate queue.
@@ -2014,17 +1755,6 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
                       </div>
                     </div>
 
-                    <div className="p-4 rounded-2xl bg-[#0A0A0B] border border-white/[0.08] space-y-2 flex flex-col items-center justify-center text-center">
-                      <div className="text-[11px] font-bold uppercase text-slate-400">Identity Baseline</div>
-                      {liveSnapshot ? (
-                        <div className="w-16 h-16 rounded-xl overflow-hidden border border-emerald-500/50 shadow-sm">
-                          <img src={liveSnapshot} alt="Snapshot preview" className="w-full h-full object-cover" />
-                        </div>
-                      ) : (
-                        <span className="text-amber-500 font-semibold">Missing snapshot</span>
-                      )}
-                      <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">Webcam Verified</span>
-                    </div>
                   </div>
 
                   {/* Discrepancy Warnings (if any) */}
@@ -2109,7 +1839,7 @@ export default function ApplicationWizard({ job, authUser, isOpen, onClose, onAp
                   <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between">
                     <button
                       type="button"
-                      onClick={() => setCurrentStep(5)}
+                      onClick={() => setCurrentStep(4)}
                       className="px-4 py-2 rounded-xl text-zinc-400 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold"
                     >
                       Back

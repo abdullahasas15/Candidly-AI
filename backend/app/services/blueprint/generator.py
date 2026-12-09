@@ -1244,12 +1244,12 @@ def _generate_single_skill_sync(
             model_used = bk_model
             logger.info("Generated raw section for '%s' using backup provider (%s)", s_name, bk_model)
         except Exception as bk_exc:
-            last_exc = f"Gemini error: {last_exc}; Backup error: {bk_exc}"
+            last_exc = bk_exc
 
     if not raw_output:
         raise BlueprintGenerationError(
-            f"Failed to generate section for skill '{skill_info.get('name')}': {last_exc}"
-        )
+            f"Could not generate the section for {s_name}. Check the AI provider connection and retry."
+        ) from last_exc
 
     def _normalize_and_validate(raw_text: str) -> tuple[Optional[SkillSectionContent], List[str], Dict[str, Any]]:
         try:
@@ -1385,6 +1385,20 @@ async def generate_single_skill_section(
     )
 
 
+def competency_expectations(section, seniority_level):
+    from backend.app.services.blueprint.seniority_config import get_seniority_profile
+
+    profile = get_seniority_profile(seniority_level)
+    rubrics = section.get("rubrics") or {}
+    expectations = []
+    for level in dict.fromkeys(profile["core_levels"] + profile["stretch_levels"]):
+        text = rubrics.get(level.lower())
+        if text:
+            expectations.append({"expectation_text": text, "source_rubric_level": level,
+                                 "importance": "core" if level in profile["core_levels"] else "stretch"})
+    return expectations
+
+
 async def generate_job_blueprint(
     job_id: str,
     job_title: str,
@@ -1394,186 +1408,28 @@ async def generate_job_blueprint(
     job_description: Optional[str] = None,
     progress_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """
-    Generate a complete, validated Job Interview Blueprint across all sections.
-
-    Enforces:
-    - Welcome (1.5m), Intro (2.0m), Candidate Q&A (2.0m), Closing (0.5m)
-    - Skill sections ordered P0 -> P1 -> P2
-    - Every P0 skill MUST have a section
-    - Voice writing rules (max ~35 words, 1 question mark, scenario-first, no leakage)
-    - Concurrency bounded to 3 parallel section generations
-    - Batched LLM review quality check
-    - Auto-repair of anchor variety (>40%) and punctuation
-    - Detailed per-stage timing breakdown and provider tracking
-    - NO silent fallback on auth errors
-    """
-    t_start = time.perf_counter()
-    if progress_callback:
-        progress_callback("budgeting", 0.05, None)
-
-    # 1. Budgeting
-    t_b0 = time.perf_counter()
+    """Allocate competency time and carry the recruiter's selected rubrics into the job."""
+    started = time.perf_counter()
     budget = calculate_blueprint_section_budgets(duration_mins, skills, seniority_level=seniority_level)
-    sections_plan = budget["sections"]
-    active_skill_mins = budget["active_skill_mins"]
-    budgeting_ms = (time.perf_counter() - t_b0) * 1000.0
-
-    # 2. Concurrently generate content for all skill sections with bounded concurrency
-    t_sec0 = time.perf_counter()
-    if progress_callback:
-        progress_callback("generating_sections", 0.15, None)
-
-    skill_sections_to_gen = [
-        (idx, s) for idx, s in enumerate(sections_plan)
-        if s.get("section_type") == "skill"
-    ]
-    sem = asyncio.Semaphore(3)
-    completed_count = 0
-    total_skill_count = len(skill_sections_to_gen)
-
-    async def _gen_bounded(idx: int, sec_meta: Dict[str, Any]):
-        nonlocal completed_count
-        async with sem:
-            res = await asyncio.to_thread(
-                _generate_single_skill_sync,
-                job_title=job_title,
-                seniority_level=seniority_level,
-                skill_info=sec_meta,
-                section_index=idx,
-                job_description=job_description,
-            )
-            completed_count += 1
-            if progress_callback:
-                prog = 0.15 + (0.50 * (completed_count / max(1, total_skill_count)))
-                progress_callback(
-                    "generating_sections",
-                    round(prog, 2),
-                    {
-                        "skill_name": sec_meta.get("name") or sec_meta.get("skill_name"),
-                        "status": "completed",
-                        "model": res.get("model_used"),
-                    }
-                )
-            return res
-
-    tasks = [_gen_bounded(idx, s) for idx, s in skill_sections_to_gen]
-    try:
-        results = await asyncio.gather(*tasks)
-    except Exception as exc:
-        logger.error("Blueprint generation failed: %s", exc)
-        raise BlueprintGenerationError(f"Blueprint generation failed: {exc}")
-
-    section_calls_ms = (time.perf_counter() - t_sec0) * 1000.0
-
-    # Map results back to sections
-    for (idx, sec_meta), res in zip(skill_sections_to_gen, results):
-        sec_meta["content"] = res["content"]
-        sec_meta["model_used"] = res["model_used"]
-
-    # Populate fixed welcome and closing scripts
-    for s in sections_plan:
-        if s.get("section_type") == "welcome":
-            s["welcome_script"] = build_welcome_script(job_title, duration_mins)
-        elif s.get("section_type") == "closing":
-            s["closing_script"] = build_closing_script(job_title)
-
-    # 3. Deterministic Auto-Repair Pass
-    t_rep0 = time.perf_counter()
-    if progress_callback:
-        progress_callback("repair_passes", 0.70, None)
-    repairs_done = auto_repair_blueprint_questions(sections_plan)
-    repair_passes_ms = (time.perf_counter() - t_rep0) * 1000.0
-    if repairs_done > 0:
-        logger.info("Auto-repaired %d question issues (variety/punctuation)", repairs_done)
-
-    # 4. Batched LLM Review Quality Check
-    t_llm0 = time.perf_counter()
-    if progress_callback:
-        progress_callback("batched_llm_review", 0.85, None)
-    from backend.app.services.blueprint.validator import run_batched_blueprint_llm_review
-    llm_review = await run_batched_blueprint_llm_review(
-        sections=sections_plan,
-        seniority_level=seniority_level,
-        job_title=job_title,
-    )
-    llm_review_ms = (time.perf_counter() - t_llm0) * 1000.0
-
-    # 5. Comprehensive Blueprint Validation
-    validation_report = validate_blueprint(
-        sections=sections_plan,
-        job_skills=skills,
-        active_skill_time=active_skill_mins,
-        total_duration_mins=duration_mins,
-        seniority_level=seniority_level,
-        llm_review=llm_review,
-    )
-
-    if not validation_report.is_valid:
-        logger.warning("Generated blueprint draft has %d validation errors: %s", len(validation_report.errors), validation_report.errors)
-
-    # 6. Provider and Model Tracking
-    used_models = [s.get("model_used") for s in sections_plan if s.get("model_used")]
-    has_backup = any(("openrouter" in str(m).lower() or "nvidia" in str(m).lower() or "backup" in str(m).lower()) for m in used_models)
-    all_backup = all(("openrouter" in str(m).lower() or "nvidia" in str(m).lower() or "backup" in str(m).lower()) for m in used_models) if used_models else False
-
-    primary_plan_model = os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash-lite")
-    from backend.app.services.llm_router import BACKUP_MODEL_PLAN
-    if has_backup:
-        provider = "backup" if all_backup else "hybrid"
-        model_name = BACKUP_MODEL_PLAN
-    else:
-        provider = "gemini"
-        model_name = primary_plan_model
-
-    # Backup Provider Quality & Approval Gate (R3.1 Requirement 2)
-    has_errors = bool(validation_report.errors)
-    if has_backup and has_errors:
-        backup_badge = "generated with backup; regenerate on primary"
-        can_be_approved = False
-    elif has_backup:
-        backup_badge = "generated with backup provider"
-        can_be_approved = True
-    else:
-        backup_badge = None
-        can_be_approved = not has_errors
-
-    t_total = (time.perf_counter() - t_start) * 1000.0
-    stage_timings = {
-        "budgeting_ms": round(budgeting_ms, 1),
-        "section_calls_ms": round(section_calls_ms, 1),
-        "repair_passes_ms": round(repair_passes_ms, 1),
-        "llm_review_ms": round(llm_review_ms, 1),
-        "failover_ms": 0.0,
-        "total_ms": round(t_total, 1),
-    }
-
-    logger.info(
-        "Blueprint generated in %.1fms (provider: %s, model: %s, backup: %s, stages: %s)",
-        t_total, provider, model_name, has_backup, stage_timings
-    )
-
+    sections = budget["sections"]
+    for section in sections:
+        if section["section_type"] == "skill":
+            section["expectations"] = competency_expectations(section, seniority_level)
+    report = validate_blueprint(sections=sections, job_skills=skills,
+                                active_skill_time=budget["active_skill_mins"],
+                                total_duration_mins=duration_mins, seniority_level=seniority_level)
+    elapsed = round((time.perf_counter() - started) * 1000, 1)
     if progress_callback:
         progress_callback("finalizing", 1.0, None)
-
     return {
-        "job_id": job_id,
-        "total_duration_mins": duration_mins,
-        "active_skill_mins": active_skill_mins,
-        "fixed_overhead_mins": budget["fixed_overhead_mins"],
-        "sections": sections_plan,
-        "validation_report": validation_report.model_dump(),
-        "budget_warnings": budget["warnings"],
-        "dropped_skills": budget["dropped_skills"],
-        "generation_provider": provider,
-        "generation_model": model_name,
-        "generation_latency_ms": round(t_total, 1),
-        "generation_stages_ms": stage_timings,
-        "is_generated_with_backup": has_backup,
-        "backup_badge": backup_badge,
-        "can_be_approved": can_be_approved,
+        "job_id": job_id, "total_duration_mins": duration_mins,
+        "active_skill_mins": budget["active_skill_mins"], "fixed_overhead_mins": budget["fixed_overhead_mins"],
+        "sections": sections, "validation_report": report.model_dump(),
+        "budget_warnings": budget["warnings"], "dropped_skills": budget["dropped_skills"],
+        "generation_provider": "role_rubrics", "generation_model": None,
+        "generation_latency_ms": elapsed, "generation_stages_ms": {"total_ms": elapsed},
+        "is_generated_with_backup": False, "backup_badge": None, "can_be_approved": report.is_valid,
     }
-
 
 
 def _suggest_skills_sync(

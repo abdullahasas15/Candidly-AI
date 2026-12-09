@@ -24,6 +24,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set, Tupl
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
 
 from backend.app.database import AsyncSessionLocal
@@ -177,7 +178,7 @@ def verify_gemini_live_model() -> bool:
 async def warmup_bridge_cache(aura_client: Optional[AuraTTSClient] = None) -> None:
     """Pre-synthesize all 8 bridge clips at startup and store in memory for 0ms playback."""
     global BRIDGE_AUDIO_CACHE
-    verify_gemini_live_model()
+    await asyncio.to_thread(verify_gemini_live_model)
     client = aura_client or AuraTTSClient(sample_rate=24000)
 
     for phrase in BRIDGE_PHRASES:
@@ -191,11 +192,10 @@ async def warmup_bridge_cache(aura_client: Optional[AuraTTSClient] = None) -> No
             if full_pcm:
                 BRIDGE_AUDIO_CACHE[phrase] = full_pcm
                 logger.info("Pre-synthesized bridge '%s' (%d bytes)", phrase, len(full_pcm))
-            else:
-                BRIDGE_AUDIO_CACHE[phrase] = generate_fallback_pcm(0.35)
         except Exception as e:
-            logger.warning("Could not pre-synthesize bridge '%s' (fallback applied): %s", phrase, e)
-            BRIDGE_AUDIO_CACHE[phrase] = generate_fallback_pcm(0.35)
+            logger.warning("Could not pre-synthesize bridge %s: %s", phrase, e)
+    if aura_client is None:
+        await client.close()
 
 
 # -----------------------------------------------------------------------------
@@ -237,7 +237,7 @@ def build_script(session: Any) -> Dict[str, Any]:
                     "kind": slot.kind,
                     "skill_name": slot_skill_name,
                     "question_text": slot.question_text,
-                    "priority_tier": "P0" if slot.is_required else "P1",
+                    "priority_tier": slot.priority_tier,
                     "section_id": slot.skill_id,
                     "expected_key_points": list(slot.expected_key_points),
                     "stretch_key_points": [],
@@ -456,6 +456,9 @@ class TurnLatencyMetrics:
     first_llm_token_time: Optional[float] = None
     first_tts_byte_time: Optional[float] = None
     bot_audio_started_time: Optional[float] = None
+    question_playback_time: Optional[float] = None
+    ack_playback_time: Optional[float] = None
+    bridge_playback_time: Optional[float] = None
     used_bridge: bool = False
     speculation_used: bool = False
     speculation_discarded: bool = False
@@ -469,25 +472,34 @@ class TurnLatencyMetrics:
         commit = self.commit_time or 0.0
         eot = self.end_of_turn_time
 
-        voiced_to_audio_ms = round((audio - voiced) * 1000.0, 1) if (voiced and audio > voiced) else 0.0
+        voiced_to_audio_ms = round((audio - voiced) * 1000.0, 1) if (voiced and audio > voiced) else None
         flux_wait_ms = (
             round((eot - voiced) * 1000.0, 1)
             if (voiced and eot and eot >= voiced)
             else None
         )
-        commit_to_audio_ms = round((audio - commit) * 1000.0, 1) if (commit and audio > commit) else 0.0
+        commit_to_audio_ms = round((audio - commit) * 1000.0, 1) if (commit and audio > commit) else None
         llm_ttft_ms = round((self.first_llm_token_time - commit) * 1000.0, 1) if (commit and self.first_llm_token_time and self.first_llm_token_time > commit) else None
         first_tts_ms = round((self.first_tts_byte_time - commit) * 1000.0, 1) if (commit and self.first_tts_byte_time and self.first_tts_byte_time > commit) else None
 
         return {
             "turn_index": self.turn_index,
-            "question_text": self.question_text[:60] + "..." if len(self.question_text) > 60 else self.question_text,
+            "voiced_to_question_audio_ms": round((self.question_playback_time - voiced) * 1000, 1)
+            if voiced and self.question_playback_time and self.question_playback_time >= voiced else None,
+            "commit_to_ack_ms": round((self.ack_playback_time - commit) * 1000, 1)
+            if self.ack_playback_time and commit else None,
+            "commit_to_bridge_ms": round((self.bridge_playback_time - commit) * 1000, 1)
+            if self.bridge_playback_time and commit else None,
             "voiced_to_audio_ms": voiced_to_audio_ms,
             "flux_wait_ms": flux_wait_ms,
             "commit_to_audio_ms": commit_to_audio_ms,
+            "commit_to_question_audio_ms": (round((self.question_playback_time - commit) * 1000, 1)
+                                             if commit and self.question_playback_time else None),
             "llm_ttft_ms": llm_ttft_ms,
             "first_tts_ms": first_tts_ms,
             "used_bridge": self.used_bridge,
+            "model_generation_latency_ms": self.model_generation_latency_ms,
+            "speculation_outcome": self.speculation_outcome,
             "speculation_used": self.speculation_used,
             "speculation_discarded": self.speculation_discarded,
             "speculation_discard_reason": self.speculation_discard_reason,
@@ -644,6 +656,7 @@ class SessionRunner:
         self.last_partial_transcript: str = ""
         self.last_partial_at_ms: int = 0
         self.stt_drop_until_ms: int = 0
+        self._flux_turn: Optional[int] = None
         # Recently committed answers (normalized): Flux finals for speech that
         # was already committed sometimes arrive MANY seconds late (observed
         # 37s in production). The quiet window can't catch those, so any final
@@ -658,7 +671,6 @@ class SessionRunner:
         # Question-token streaming: when True (committed decisions only), the
         # runner forwards partial question text from the LLM stream to the UI
         # so decision latency feels like live typing instead of dead air.
-        self.stream_question_to_ui: bool = True
         self._last_q_delta_sent: str = ""
 
         # Live client presence: gates candidate-presence timers (silence ladder,
@@ -721,6 +733,7 @@ class SessionRunner:
         self.timer_tasks: Dict[str, asyncio.Task[None]] = {}
 
         # Speculative reply state
+        self.decision_task: Optional[asyncio.Task[None]] = None
         self.spec_task: Optional[asyncio.Task[None]] = None
         self.spec_token: Optional[str] = None
         self.spec_source_text: str = ""
@@ -746,8 +759,10 @@ class SessionRunner:
         # Transcript sequencing: one monotonic counter shared by bot questions
         # and candidate answers so the stored transcript interleaves in true
         # chronological order (required by the post-interview judge).
+        self._transcript_write: Optional[asyncio.Task[None]] = None
+        self._transcript_write_failed = False
         self.transcript_seq: int = 0
-        self._persisted_bot_texts: Set[str] = set()
+        self._persisted_bot_speech_ids: Set[str] = set()
 
         # Latency tracking
         self.current_metrics = TurnLatencyMetrics()
@@ -897,10 +912,40 @@ class SessionRunner:
             if not t.done():
                 t.cancel()
         self.timer_tasks.clear()
+        if self.decision_task and not self.decision_task.done():
+            self.decision_task.cancel()
         if self.spec_task and not self.spec_task.done():
             self.spec_task.cancel()
         if self.speech_task and not self.speech_task.done():
             self.speech_task.cancel()
+        if self.active_speech_fallback_task:
+            self.active_speech_fallback_task.cancel()
+        await self.flush_transcript()
+
+    def _queue_transcript_write(self, write: Callable[[], Any]) -> None:
+        previous = self._transcript_write
+
+        async def persist_in_order():
+            if previous and not previous.done():
+                await previous
+            for attempt in range(3):
+                try:
+                    await write()
+                    return
+                except Exception:
+                    if attempt == 2:
+                        self._transcript_write_failed = True
+                        logger.exception("Transcript write failed for session %s", self.session_id)
+                    else:
+                        await asyncio.sleep(0.1 * 2 ** attempt)
+
+        self._transcript_write = asyncio.create_task(persist_in_order())
+
+    async def flush_transcript(self) -> None:
+        if self._transcript_write is not None:
+            await asyncio.shield(self._transcript_write)
+        if self._transcript_write_failed:
+            raise RuntimeError("Interview transcript could not be saved")
 
     async def _flush_checkpoint_chain(self) -> None:
         """Wait for the latest serialized checkpoint chain to finish."""
@@ -935,11 +980,17 @@ class SessionRunner:
             self._last_persisted_q_idx = self.state.current_question_index
             self._last_persisted_committed = self.state.is_committed
 
+            transcript_write = self._transcript_write
+
             async def _do_checkpoint():
                 try:
+                    if transcript_write:
+                        await asyncio.shield(transcript_write)
+                    if self._transcript_write_failed or checkpoint_phase == ConductorPhase.COMPLETED.value:
+                        return
                     async with AsyncSessionLocal() as db:
                         res = await db.execute(
-                            select(InterviewSession).where(InterviewSession.id == self.session_id)
+                            select(InterviewSession).where(InterviewSession.id == self.session_id).with_for_update()
                         )
                         sess = res.scalar_one_or_none()
                         if sess and sess.status != "completed":
@@ -983,6 +1034,12 @@ class SessionRunner:
                     self.current_metrics = TurnLatencyMetrics(turn_index=self.current_metrics.turn_index + 1)
 
                 if isinstance(event, BotAudioStarted):
+                    if event.speech_id.startswith("ack_speech_") and self.current_metrics.ack_playback_time is None:
+                        self.current_metrics.ack_playback_time = time.perf_counter()
+                    if event.speech_id.startswith("bridge_") and self.current_metrics.bridge_playback_time is None:
+                        self.current_metrics.bridge_playback_time = time.perf_counter()
+                    if not event.speech_id.startswith(("bridge_", "ack_speech_")) and self.current_metrics.question_playback_time is None:
+                        self.current_metrics.question_playback_time = time.perf_counter()
                     if self.current_metrics.bot_audio_started_time is None:
                         self.current_metrics.bot_audio_started_time = time.perf_counter()
                     if self.current_metrics.commit_time or self.current_metrics.last_voiced_frame_time:
@@ -993,13 +1050,13 @@ class SessionRunner:
                             self.latency_history.append(metrics_dict)
                         if len(self.latency_history) >= 10:
                             latencies = sorted(
-                                m["commit_to_audio_ms"] for m in self.latency_history if m.get("commit_to_audio_ms")
+                                m["voiced_to_question_audio_ms"] for m in self.latency_history if m.get("voiced_to_question_audio_ms") is not None
                             )
                             if latencies:
                                 p50 = latencies[len(latencies) // 2]
                                 p95 = latencies[min(int(len(latencies) * 0.95), len(latencies) - 1)]
                                 logger.info(
-                                    "Session %s turn latency stats (turns=%d): p50=%.1fms, p95=%.1fms",
+                                    "Session %s last voiced frame to question playback (turns=%d): p50=%.1fms, p95=%.1fms",
                                     self.session_id, len(latencies), p50, p95
                                 )
                         if self.websocket:
@@ -1013,9 +1070,6 @@ class SessionRunner:
                 # Pure reducer step
                 self.state, effects = step(self.state, event)
 
-                # Persist state
-                await self._save_state()
-
                 # Sequential effect execution: defer EmitUI(status="completed") until DB finalization succeeds
                 completed_effect: Optional[EmitUI] = None
                 for effect in effects:
@@ -1023,6 +1077,8 @@ class SessionRunner:
                         completed_effect = effect
                         continue
                     await self._execute_effect(effect)
+
+                await self._save_state()
 
                 # Log phase transitions
                 if self.state.phase != prev_phase:
@@ -1044,6 +1100,7 @@ class SessionRunner:
                         self.is_finalizing = True
 
                         async def _do_finalize():
+                            await self.flush_transcript()
                             async with AsyncSessionLocal() as db:
                                 await finalize_interview_session(self.session_id, ended_by="candidate", db=db)
 
@@ -1127,7 +1184,6 @@ class SessionRunner:
 
     async def _handle_speak_ack(self, effect: SpeakAck) -> None:
         """Execute SpeakAck effect: immediately stream Aura-2 synthesizing the ack alone."""
-        self.current_metrics.commit_time = time.perf_counter()
         self.last_spoken_tts_text = effect.text
 
         # Record segment in authoritative outbound speech ledger (Phase A6)
@@ -1161,62 +1217,12 @@ class SessionRunner:
             except Exception:
                 pass
 
-        if self.websocket:
-            try:
-                await self.websocket.send_json({
-                    "type": "TTSStarted",
-                    "speech_id": effect.speech_id,
-                    "text": effect.text,
-                    "is_ack": True,
-                })
-                await self.websocket.send_json({
-                    "type": "BotSpeechStarted",
-                    "speech_id": effect.speech_id,
-                    "text": effect.text,
-                    "is_ack": True,
-                })
-            except Exception:
-                pass
-
-        await self.queue.put(BotAudioStarted(speech_id=effect.speech_id, now_ms=self.now_ms()))
-
-        # Stream the ack audio
         if self.speech_task and not self.speech_task.done():
             self.speech_task.cancel()
-
-        async def _speak_ack_task():
-            try:
-                is_spec = False
-                first_ack_chunk = True
-                self.speech_ledger.mark_sent(effect.speech_id, self.now_ms())
-                async for chunk in self.aura_client.speak(effect.text):
-                    if first_ack_chunk:
-                        first_ack_chunk = False
-                        self.speech_ledger.mark_started(effect.speech_id, self.now_ms(), kind="ack")
-                    if self.websocket:
-                        await self.websocket.send_bytes(chunk)
-                self.speech_ledger.mark_completed(effect.speech_id, self.now_ms(), kind="ack")
-                if self.websocket:
-                    await self.websocket.send_json({
-                        "type": "TTSDone",
-                        "speech_id": effect.speech_id,
-                        "is_ack": True,
-                        "is_speculative": is_spec,
-                    })
-            except asyncio.CancelledError:
-                self.speech_ledger.mark_cancelled(effect.speech_id)
-                if self.websocket:
-                    await self.websocket.send_json({"type": "TTSCancelled", "speech_id": effect.speech_id})
-            except Exception as e:
-                logger.error("Error streaming SpeakAck: %s", repr(e), exc_info=True)
-            finally:
-                await self.queue.put(BotSpeechDone(speech_id=effect.speech_id, now_ms=self.now_ms()))
-
-        self.speech_task = asyncio.create_task(_speak_ack_task())
+        self.speech_task = asyncio.create_task(self._stream_aura_speech(effect))
 
     async def _handle_speak(self, effect: Speak) -> None:
         """Execute Speak effect: stream Aura-2 synthesizing ack and question back-to-back under same speech_id."""
-        self.current_metrics.commit_time = time.perf_counter()
         self.current_metrics.question_text = effect.text
         self.last_spoken_tts_text = effect.text
 
@@ -1284,8 +1290,8 @@ class SessionRunner:
         # full Q&A context for the post-interview judge and recruiter replay.
         # Offloaded to a task so the DB write never delays TTS streaming.
         bot_text = (getattr(effect, "question_text", None) or effect.text or "").strip()
-        if bot_text and bot_text not in self._persisted_bot_texts:
-            self._persisted_bot_texts.add(bot_text)
+        if bot_text and effect.speech_id not in self._persisted_bot_speech_ids:
+            self._persisted_bot_speech_ids.add(effect.speech_id)
             self.transcript_seq += 1
             bot_seq = self.transcript_seq
             bot_kind = str(getattr(effect, "kind", "") or "question")
@@ -1293,30 +1299,31 @@ class SessionRunner:
             async def _persist_bot_turn():
                 try:
                     async with AsyncSessionLocal() as db:
-                        db.add(InterviewTranscriptTurn(
-                            session_id=self.session_id,
+                        row_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"candidly:{self.session_id}:speech:{effect.speech_id}"))
+                        stmt = insert(InterviewTranscriptTurn).values(
+                            id=row_id, session_id=self.session_id,
                             turn_type=bot_kind,
                             speaker="ai",
                             text=bot_text,
                             spoken_text=(effect.text or "").strip() or None,
                             sequence_number=bot_seq,
-                        ))
+                        )
+                        await db.execute(stmt.on_conflict_do_nothing(index_elements=["id"]))
                         await db.commit()
                 except Exception as e:
-                    logger.debug("Could not persist bot transcript turn: %s", e)
+                    raise RuntimeError("Could not save interviewer transcript") from e
 
-            asyncio.create_task(_persist_bot_turn())
+            self._queue_transcript_write(_persist_bot_turn)
 
         if self.websocket:
             if self.speech_task and not self.speech_task.done():
                 self.speech_task.cancel()
             self.speech_task = asyncio.create_task(self._stream_aura_speech(effect))
 
-    async def _stream_aura_speech(self, effect: Speak) -> None:
-        """Stream Aura-2 TTS chunks to the client over WebSocket.
-        Synthesizes ack and question as two Aura-2 requests streamed back to back under the same speech_id.
-        """
+    async def _stream_aura_speech(self, effect: Union[Speak, SpeakAck]) -> None:
+        """Stream one utterance and wait for its browser playback receipt."""
         speech_id = effect.speech_id
+        is_ack = isinstance(effect, SpeakAck)
         try:
             # Small initial breather on session start so client audio worklets are attached
             if self.state.phase == ConductorPhase.WELCOME:
@@ -1331,10 +1338,13 @@ class SessionRunner:
             total_pcm_bytes = 0
             self.speech_ledger.mark_sent(speech_id, self.now_ms())
             async for chunk in self.aura_client.speak(to_speak):
+                if not chunk:
+                    continue
                 total_pcm_bytes += len(chunk)
                 if first_chunk:
                     first_chunk = False
-                    self.current_metrics.first_tts_byte_time = time.perf_counter()
+                    if self.current_metrics.first_tts_byte_time is None:
+                        self.current_metrics.first_tts_byte_time = time.perf_counter()
                     self.speech_ledger.mark_started(speech_id, self.now_ms())
                     if self.websocket:
                         await self.websocket.send_json({
@@ -1343,16 +1353,20 @@ class SessionRunner:
                             "voice": self.aura_client.voice,
                             "text": to_speak,
                             "is_speculative": is_spec,
+                            "is_ack": is_ack,
                         })
                 if self.websocket:
                     await self.websocket.send_bytes(chunk)
 
+            if not total_pcm_bytes:
+                raise RuntimeError("Speech synthesis returned no audio")
             self.speech_ledger.mark_completed(speech_id, self.now_ms())
             if self.websocket:
                 await self.websocket.send_json({
                     "type": "TTSDone",
                     "speech_id": speech_id,
                     "is_speculative": is_spec,
+                    "is_ack": is_ack,
                 })
 
             # Playout duration fallback: 24kHz 16-bit mono = 48,000 bytes/sec
@@ -1381,12 +1395,11 @@ class SessionRunner:
             self.speech_ledger.mark_cancelled(speech_id)
             if self.websocket:
                 try:
-                    await self.websocket.send_json({"type": "TTSError", "speech_id": speech_id, "error": str(e)})
+                    await self.websocket.send_json({"type": "TTSError", "speech_id": speech_id,
+                                                    "is_ack": is_ack, "text": effect.text})
                 except Exception:
                     pass
             # Clear stuck speaking state and transition to listening
-            self.state.bot_speaking = False
-            self.state.bot_audio_started = False
             await self.queue.put(BotSpeechDone(speech_id=speech_id, now_ms=self.now_ms()))
 
     async def _handle_cancel_speech(self) -> None:
@@ -1395,6 +1408,8 @@ class SessionRunner:
             self.active_speech_fallback_task.cancel()
         if self.speech_task and not self.speech_task.done():
             self.speech_task.cancel()
+        if self.decision_task and not self.decision_task.done():
+            self.decision_task.cancel()
         if self.spec_task and not self.spec_task.done():
             self.spec_task.cancel()
         self.spec_token = None
@@ -1410,19 +1425,16 @@ class SessionRunner:
 
     async def _handle_request_decision(self, effect: RequestDecision) -> None:
         """Handle conductor RequestDecision effect: reuse speculative decision if context matches, or call LLM."""
-        self.current_metrics.commit_time = time.perf_counter()
+        if self.decision_task and not self.decision_task.done():
+            self.decision_task.cancel()
+        self.decision_task = asyncio.create_task(self._resolve_decision(effect))
+
+    async def _resolve_decision(self, effect: RequestDecision) -> None:
         committed_answer = effect.answer_text
         committed_snapshot = getattr(effect, "snapshot", None)
 
         # 1. Speculative decision match check
         if self.spec_token and self.spec_snapshot:
-            # Wait briefly if speculative task is currently in flight (up to 0.8s)
-            if self.spec_task and not self.spec_task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(self.spec_task), timeout=0.8)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    pass
-
             snap = self.spec_snapshot
             comm = committed_snapshot
             spec_outcome = None
@@ -1453,8 +1465,20 @@ class SessionRunner:
                 else:
                     spec_outcome = "reused"
 
+            # Only a matching in-flight request is worth waiting for. This
+            # task runs independently of the microphone and playback queue.
+            if spec_outcome == "discard_not_ready" and self.spec_task and not self.spec_task.done():
+                await asyncio.shield(self.spec_task)
+                if self.state.decision_token != effect.token:
+                    return
+                if self.spec_snapshot is snap and self.spec_decision is not None:
+                    spec_outcome = "reused"
+
             if spec_outcome == "reused":
                 # Exact match across all context dimensions! Reuse speculation!
+                turn_entry = {"question": effect.question_text, "answer": committed_answer}
+                if not self.recent_turns or self.recent_turns[-1] != turn_entry:
+                    self.recent_turns.append(turn_entry)
                 self.current_metrics.speculation_used = True
                 self.current_metrics.speculation_discarded = False
                 self.current_metrics.speculation_outcome = "reused"
@@ -1540,7 +1564,7 @@ class SessionRunner:
                 self.spec_decision = None
 
         # 2. Spawning LLM decision task
-        asyncio.create_task(self._call_decision_llm(effect))
+        await self._call_decision_llm(effect)
 
     def _build_qa_prompt(self, candidate_question: str, last_ack_opener: Optional[str]) -> Tuple[str, str, Dict[str, str]]:
         job_record = self.state.job_record or (self.script.get("job_record", {}) if isinstance(self.script, dict) else {}) or {}
@@ -1610,7 +1634,7 @@ class SessionRunner:
         return system_prompt, user_prompt
 
     async def _call_decision_llm(self, effect: RequestDecision) -> None:
-        self._last_q_delta_sent = ""
+        last_delta = ""
         """Call LLM via router to evaluate candidate answer and return decision JSON."""
         start_time = time.perf_counter()
         model_name = os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite")
@@ -1938,12 +1962,13 @@ class SessionRunner:
                             # fire-and-forget WS send, throttled to a frame
                             # every few characters of growth so the candidate
                             # sees the next question typing in live.
-                            if not self.stream_question_to_ui or not self.websocket:
+                            nonlocal last_delta
+                            if effect.token != self.state.decision_token or not self.websocket:
                                 return
-                            if partial_text and len(partial_text) - len(self._last_q_delta_sent) < 4:
+                            if partial_text and len(partial_text) - len(last_delta) < 4:
                                 return
-                            self._last_q_delta_sent = partial_text
-                            asyncio.create_task(self._send_question_delta(partial_text))
+                            last_delta = partial_text
+                            asyncio.create_task(self._send_question_delta(partial_text, effect.token))
 
                         selector_out, sel_metrics = await select_next_interview_action(
                             selector_input,
@@ -1954,8 +1979,7 @@ class SessionRunner:
                         metrics.update(sel_metrics)
                         # Carry the estimated rubric level across turns so the
                         # escalation ladder continues (L2 shown → probe L3/L4).
-                        if selector_out.estimated_rubric_level:
-                            self.state.estimated_level_per_skill[effect.skill] = selector_out.estimated_rubric_level
+                        # Apply the estimate only when this decision is accepted.
                         covered = [str(c) for c in (selector_out.covered_expectations or [])]
                         if held_qa_acks and selector_out.decision != "CANDIDATE_QA":
                             for payload in held_qa_acks:
@@ -2153,10 +2177,12 @@ class SessionRunner:
                                 "covered_expectations": covered,
                             }
 
+                        if decision_dict and selector_out.estimated_rubric_level:
+                            decision_dict["estimated_rubric_level"] = selector_out.estimated_rubric_level
                         # Dedupe guard: the speculative lookahead may have recorded this
                         # turn already via the shared decision pipeline.
                         turn_entry = {"question": effect.question_text, "answer": effect.answer_text}
-                        if not self.recent_turns or self.recent_turns[-1] != turn_entry:
+                        if effect.token == self.state.decision_token and (not self.recent_turns or self.recent_turns[-1] != turn_entry):
                             self.recent_turns.append(turn_entry)
                 logger.info(
                     "Decision Call Latency Diagnosis: TTFT=%sms, Ack=%sms, Total=%sms, Model=%s, Provider=%s, 429s=%d, Tokens=%d, Thinking=%s",
@@ -2207,8 +2233,10 @@ class SessionRunner:
             logger.warning("Outer Decision LLM call error: %s", e)
             decision_dict = None
 
+        if effect.token not in (self.state.decision_token, self.spec_token):
+            return
         self.last_raw_decision = decision_dict
-        self.last_decision_used_fallback = (decision_dict is None)
+        self.last_decision_used_fallback = decision_dict is None or bool(metrics.get("fallback_used"))
         latency_ms = (time.perf_counter() - start_time) * 1000.0
         self.last_decision_latency_ms = latency_ms
         self.current_metrics.model_generation_latency_ms = latency_ms
@@ -2222,7 +2250,7 @@ class SessionRunner:
                 provider=metrics.get("provider", "bedrock"),
                 model=metrics.get("model_name", model_name),
                 latency_ms=latency_ms,
-                degraded=False,
+                degraded=self.last_decision_used_fallback,
             )
 
         # Enqueue DecisionReady with immutable snapshot
@@ -2269,6 +2297,8 @@ class SessionRunner:
         if os.getenv("INTERVIEW_DISABLE_PLAN_SPECULATION", "").lower() in {"1", "true", "yes"}:
             return
 
+        if self.spec_task and not self.spec_task.done():
+            self.spec_task.cancel()
         self.spec_token = effect.token
         self.spec_source_text = effect.source_text
         self.spec_snapshot = getattr(effect, "snapshot", None)
@@ -2330,11 +2360,7 @@ class SessionRunner:
                 # is DISABLED here: speculative text may be discarded, and
                 # showing it while the candidate is still speaking would be
                 # jarring.
-                self.stream_question_to_ui = False
-                try:
-                    await self._call_decision_llm(req)
-                finally:
-                    self.stream_question_to_ui = True
+                await self._call_decision_llm(req)
                 self.spec_inference_latency_ms = (time.perf_counter() - self.spec_start_wall_time) * 1000.0
                 self.spec_decision = self.last_raw_decision
             except Exception as e:
@@ -2356,16 +2382,9 @@ class SessionRunner:
         """Play a pre-synthesized conversational bridge clip immediately (0ms latency)."""
         cached_pcm = BRIDGE_AUDIO_CACHE.get(effect.text)
         if not cached_pcm:
-            # Cache miss: synthesize on the fly and cache so this phrase is instant next time.
-            try:
-                chunks: List[bytes] = []
-                async for chunk in self.aura_client.speak(effect.text):
-                    chunks.append(chunk)
-                cached_pcm = b"".join(chunks) or generate_fallback_pcm(0.35)
-                BRIDGE_AUDIO_CACHE[effect.text] = cached_pcm
-            except Exception as synth_err:
-                logger.warning("On-the-fly bridge synthesis failed for '%s': %s", effect.text, synth_err)
-                cached_pcm = generate_fallback_pcm(0.35)
+            # An optional filler must never hold up the real question.
+            self.state.bridge_played_for_commit = False
+            return
         self.current_metrics.used_bridge = True
         logger.info("Playing pre-synthesized bridge '%s' (%d bytes) for speech %s", effect.text, len(cached_pcm), effect.speech_id)
 
@@ -2407,7 +2426,7 @@ class SessionRunner:
         self._handle_cancel_timer(effect.name)
 
         async def _timer_worker(name: str, at_ms: int, token: str, delay_ms: int) -> None:
-            delay_s = (delay_ms / 1000.0) if delay_ms > 0 else max(0.0, (at_ms - self.now_ms()) / 1000.0)
+            delay_s = max(0.0, (at_ms - self.now_ms()) / 1000.0)
             try:
                 await asyncio.sleep(delay_s)
                 if name in _CLIENT_PRESENCE_TIMER_NAMES:
@@ -2443,12 +2462,14 @@ class SessionRunner:
 
     async def _handle_persist(self, turn: Dict[str, Any]) -> None:
         """Persist turn to database and session trace."""
+        self.current_metrics.commit_time = time.perf_counter()
         # Arm the post-commit STT quiet window: finals for speech that was
         # already committed (still in flight inside Flux) must be dropped so
         # they cannot become a ghost answer on the next question. The bot
         # speaks for several seconds after every commit, so legitimate new
         # speech cannot produce an EndOfTurn inside this window.
         self.stt_drop_until_ms = self.now_ms() + 2500
+        self._flux_turn = None
         self.last_partial_transcript = ""
         self.last_partial_at_ms = 0
         committed_norm = normalize_text_for_hash(turn.get("answer", "") or "")
@@ -2475,6 +2496,7 @@ class SessionRunner:
             try:
                 await self.websocket.send_json({
                     "type": "CommittedAnswer",
+                    "turn_id": turn_id,
                     "text": turn.get("answer", ""),
                 })
                 await self.websocket.send_json({
@@ -2484,6 +2506,13 @@ class SessionRunner:
             except Exception:
                 pass
 
+        self.transcript_seq += 1
+        sequence_number = self.transcript_seq
+        skill = turn.get("skill_name") or ""
+        covered = list(self.state.covered_expectations_per_skill.get(skill, []))
+        self._queue_transcript_write(lambda: self._write_candidate_turn(turn, turn_id, sequence_number, covered))
+
+    async def _write_candidate_turn(self, turn: dict, turn_id: str, sequence_number: int, covered_now: list[str]) -> None:
         # Persist dynamic question to database if not present (Requirement 8)
         if turn.get("question_kind") in ("followup_dynamic", "director_question") or turn.get("question_index", 0) >= 1000:
             try:
@@ -2514,8 +2543,6 @@ class SessionRunner:
         try:
             q_idx = turn.get("question_index")
             if isinstance(q_idx, int) and 0 <= q_idx < 1000:
-                skill = turn.get("skill_name") or ""
-                covered_now = list(self.state.covered_expectations_per_skill.get(skill, []) or [])
                 async with AsyncSessionLocal() as db:
                     row_q = await db.execute(
                         select(InterviewQuestion).where(
@@ -2544,18 +2571,21 @@ class SessionRunner:
         # Persist to database (InterviewTranscriptTurn)
         try:
             async with AsyncSessionLocal() as db:
-                self.transcript_seq += 1
-                db_turn = InterviewTranscriptTurn(
-                    session_id=self.session_id,
+                # Automatic commits are provisional until playback starts.
+                # A resumed answer replaces its original text in the same slot.
+                row_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"candidly:{self.session_id}:{turn_id}"))
+                stmt = insert(InterviewTranscriptTurn).values(
+                    id=row_id, session_id=self.session_id,
                     turn_type=turn.get("question_kind", "candidate_answer"),
-                    speaker="candidate",
-                    text=turn.get("answer", ""),
-                    sequence_number=self.transcript_seq,
+                    speaker="candidate", text=turn.get("answer", ""),
+                    sequence_number=sequence_number,
                 )
-                db.add(db_turn)
+                await db.execute(stmt.on_conflict_do_update(
+                    index_elements=["id"], set_={"text": stmt.excluded.text},
+                ))
                 await db.commit()
         except Exception as e:
-            logger.warning("Could not persist InterviewTranscriptTurn to DB: %s", e)
+            raise RuntimeError("Could not save candidate transcript") from e
 
     async def _handle_emit_ui(self, effect: EmitUI) -> None:
         """Send UI status update frame over WebSocket."""
@@ -2596,24 +2626,27 @@ class SessionRunner:
 
     async def on_playback_started(self, speech_id: str) -> None:
         """Worklet sent playback_started on first audible sample."""
-        self.current_metrics.bot_audio_started_time = time.perf_counter()
+        if speech_id != self.state.active_speech_id and not speech_id.startswith("bridge_"):
+            return
         await self.queue.put(BotAudioStarted(speech_id=speech_id, now_ms=self.now_ms()))
 
     async def on_playback_ended(self, speech_id: str) -> None:
         """Worklet sent playback_ended when ring buffer drained."""
-        if self.active_speech_fallback_task and not self.active_speech_fallback_task.done():
+        if speech_id != self.state.active_speech_id:
+            return
+        if self.active_speech_fallback_task:
             self.active_speech_fallback_task.cancel()
         await self.queue.put(BotSpeechDone(speech_id=speech_id, now_ms=self.now_ms()))
 
     async def on_ready_button(self) -> None:
         await self.queue.put(ReadyButton(now_ms=self.now_ms()))
 
-    async def _send_question_delta(self, partial_text: str) -> None:
-        """Stream partial next-question text to the UI (live typing feel)."""
-        if not self.websocket:
+    async def _send_question_delta(self, partial_text: str, token: Optional[str] = None) -> None:
+        """Send captions only for the currently committed request."""
+        if not self.websocket or (token and token != self.state.decision_token):
             return
         try:
-            await self.websocket.send_json({"type": "QuestionDelta", "text": partial_text})
+            await self.websocket.send_json({"type": "QuestionDelta", "text": partial_text, "request_id": token})
         except Exception:
             pass
 
@@ -2649,7 +2682,7 @@ class SessionRunner:
                 abs(int.from_bytes(raw_bytes[j : j + 2], "little", signed=True))
                 for j in range(0, len(raw_bytes), 2)
             )
-            if peak > 400:
+            if peak > 400 and self.current_metrics.commit_time is None:
                 self.current_metrics.last_voiced_frame_time = time.perf_counter()
 
         if self.flux_client:
@@ -2676,10 +2709,23 @@ class SessionRunner:
         now = self.now_ms()
 
         if isinstance(event, StartOfTurn):
+            self._flux_turn = event.turn_index
+            self.last_partial_transcript = ""
+            self.last_partial_at_ms = 0
             self.new_turn_started = True
             await self.queue.put(TurnStart(now_ms=now))
 
-        elif isinstance(event, Update):
+        elif isinstance(event, (Update, EagerEndOfTurn, EndOfTurn)):
+            # Filter before caching any interim text for Done Answering.
+            # A fresh start opens its own turn even during the old tail window.
+            if self._flux_turn is not None and event.turn_index != self._flux_turn:
+                return
+            if not self.new_turn_started and (
+                now < self.stt_drop_until_ms or self._is_ghost_final(event.text)
+            ):
+                return
+
+        if isinstance(event, Update):
             # Track the latest interim hypothesis server-side: a manual commit
             # ("Done Answering") can arrive while this speech is still
             # in-flight (no Flux EndOfTurn yet). Without this, the commit
@@ -2698,12 +2744,6 @@ class SessionRunner:
             self.current_metrics.eager_eot_time = time.perf_counter()
             self.last_partial_transcript = event.text
             self.last_partial_at_ms = now
-            if now < self.stt_drop_until_ms or (self._is_ghost_final(event.text) and not self.new_turn_started):
-                # Tail of previous turn's in-flight speech (or a final whose
-                # text was already committed): drop so it cannot become a
-                # ghost answer on the next question.
-                logger.debug("Dropping stale EagerEndOfTurn (post-commit window or ghost text)")
-                return
             if self.websocket:
                 try:
                     await self.websocket.send_json({"type": "Update", "text": event.text})
@@ -2716,9 +2756,7 @@ class SessionRunner:
 
         elif isinstance(event, EndOfTurn):
             self.current_metrics.end_of_turn_time = time.perf_counter()
-            if now < self.stt_drop_until_ms or (self._is_ghost_final(event.text) and not self.new_turn_started):
-                logger.debug("Dropping stale EndOfTurn (post-commit window or ghost text)")
-                return
+            self._flux_turn = None
             if self.websocket:
                 try:
                     await self.websocket.send_json({"type": "Update", "text": event.text})

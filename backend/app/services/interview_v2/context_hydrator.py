@@ -344,7 +344,6 @@ async def hydrate_interview_context(
             selectinload(JobPosting.certifications),
             selectinload(JobPosting.custom_questions),
             selectinload(JobPosting.active_blueprint).selectinload(InterviewBlueprint.sections).selectinload(BlueprintSection.expectations),
-            selectinload(JobPosting.active_blueprint).selectinload(InterviewBlueprint.sections).selectinload(BlueprintSection.questions),
         )
     )
     job_res = await db.execute(job_stmt)
@@ -429,17 +428,6 @@ async def hydrate_interview_context(
                 }
                 for e in (sec.expectations or [])
             ]
-            b_qs = [
-                {
-                    "id": q.id,
-                    "order_index": q.order_index,
-                    "question_role": q.question_role,
-                    "question_text": q.question_text,
-                    "trigger_condition": q.trigger_condition,
-                    "target_expectation_ids": q.target_expectation_ids,
-                }
-                for q in (sec.questions or [])
-            ]
             bp_sections.append({
                 "id": sec.id,
                 "order_index": sec.order_index,
@@ -452,7 +440,6 @@ async def hydrate_interview_context(
                 "welcome_script": sec.welcome_script,
                 "closing_script": sec.closing_script,
                 "expectations": exps,
-                "questions": b_qs,
             })
 
     # Duration: authoritative from job

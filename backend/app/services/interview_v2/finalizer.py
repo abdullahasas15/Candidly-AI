@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime
 from typing import Any, Optional
 
@@ -32,6 +33,10 @@ from backend.app.models import (
 from backend.app.services.interview.turn_evaluator import evaluate_interview_session
 
 logger = logging.getLogger(__name__)
+
+
+def evaluation_enabled() -> bool:
+    return os.getenv("INTERVIEW_EVALUATION_ENABLED", "false").lower() == "true"
 
 
 class SessionPersistenceError(Exception):
@@ -137,14 +142,7 @@ async def _finalize_session_in_db(
 
     if session is None:
         logger.warning("InterviewSession %s not found in DB during finalization", session_id)
-        return {
-            "status": "completed",
-            "session_id": session_id,
-            "application_id": None,
-            "already_completed": False,
-            "evaluation_scheduled": False,
-            "message": f"InterviewSession {session_id} not found in database.",
-        }
+        raise SessionPersistenceError("Interview session does not exist")
 
     is_already_completed = (session.status == "completed")
     should_schedule_eval = False
@@ -179,7 +177,7 @@ async def _finalize_session_in_db(
         )
 
     # 3. Schedule evaluation exactly once for non-practice sessions
-    if not session.is_practice:
+    if evaluation_enabled() and not session.is_practice:
         eval_stmt = select(InterviewEvaluation.id).where(InterviewEvaluation.session_id == session.id)
         existing_eval = (await db.execute(eval_stmt)).scalars().first()
         if not existing_eval:

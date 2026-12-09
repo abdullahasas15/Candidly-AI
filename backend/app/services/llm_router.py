@@ -30,7 +30,7 @@ import httpx
 from botocore.eventstream import EventStreamBuffer
 from openai import AsyncOpenAI, OpenAI
 
-load_dotenv(override=True)
+load_dotenv()
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -249,18 +249,18 @@ def extract_action_and_ack_from_json_stream(accumulated: str) -> Optional[Dict[s
 # Key Retrieval Helpers
 # ---------------------------------------------------------------------------
 def get_bedrock_bearer_token() -> Optional[str]:
-    load_dotenv(override=True)
+    load_dotenv()
     token = os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip()
     return token if token else None
 
 
 def get_bedrock_model_id() -> str:
-    load_dotenv(override=True)
+    load_dotenv()
     return os.getenv("modelId", "apac.amazon.nova-lite-v1:0").strip()
 
 
 def get_bedrock_region() -> str:
-    load_dotenv(override=True)
+    load_dotenv()
     return os.getenv("region_name", "ap-southeast-2").strip()
 
 
@@ -285,7 +285,7 @@ def is_failover_enabled() -> bool:
 def can_failover_candidate_data() -> bool:
     if not is_failover_enabled():
         return False
-    return os.getenv("AI_FAILOVER_CANDIDATE_DATA", "true").lower() in ("true", "1", "yes")
+    return os.getenv("AI_FAILOVER_CANDIDATE_DATA", "false").lower() in ("true", "1", "yes")
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +405,7 @@ class GeminiKeyManager:
         self.reload_keys()
 
     def reload_keys(self):
-        load_dotenv(override=True)
+        load_dotenv()
         keys: List[Tuple[str, str]] = []
         for name in ["GEMINI_API_KEY1", "GEMINI_API_KEY2", "GEMINI_API_KEY3", "GEMINI_API_KEY", "GOOGLE_API_KEY"]:
             val = (os.getenv(name) or "").strip()
@@ -476,8 +476,9 @@ class GenerateContentResponse:
 
 
 class BedrockModelsAdapter:
-    def __init__(self, key_manager: GeminiKeyManager):
+    def __init__(self, key_manager: GeminiKeyManager, candidate_data: bool = False):
         self._key_manager = key_manager
+        self._candidate_data = candidate_data
 
     def generate_content(
         self,
@@ -552,14 +553,17 @@ class BedrockModelsAdapter:
                     cleaned = clean_json_markdown(raw) if json_mode else raw
                     return GenerateContentResponse(cleaned)
                 else:
-                    logger.warning("Bedrock generate_content returned %d: %s; falling back to Gemini", resp.status_code, resp.text[:120])
+                    logger.warning("Bedrock generate_content returned %d: %s", resp.status_code, resp.text[:120])
             except Exception as bed_exc:
-                logger.warning("Bedrock generate_content error: %s; falling back to Gemini", bed_exc)
+                logger.warning("Bedrock generate_content error: %s", bed_exc)
+
+        if self._candidate_data and not can_failover_candidate_data():
+            raise RuntimeError("Candidate data provider fallback is disabled")
 
         # Fallback to real Gemini client
         real_client = self._key_manager.get_client()
         return real_client.models.generate_content(
-            model=model or os.getenv("GEMINI_MODEL_LIVE", LIVE_MODEL_NAME),
+            model=model or os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite"),
             contents=contents,
             config=config,
             **kwargs,
@@ -575,18 +579,18 @@ class BedrockModelsAdapter:
 
 
 class BedrockFirstGeminiAdapter:
-    def __init__(self, key_manager: GeminiKeyManager):
+    def __init__(self, key_manager: GeminiKeyManager, candidate_data: bool = False):
         self._key_manager = key_manager
-        self.models = BedrockModelsAdapter(key_manager)
+        self.models = BedrockModelsAdapter(key_manager, candidate_data)
 
     def __getattr__(self, name: str) -> Any:
         real_client = self._key_manager.get_client()
         return getattr(real_client, name)
 
 
-def get_gemini_client(key_index: Optional[int] = None):
+def get_gemini_client(key_index: Optional[int] = None, *, candidate_data: bool = False):
     if get_bedrock_bearer_token():
-        return BedrockFirstGeminiAdapter(GEMINI_KEY_MANAGER)
+        return BedrockFirstGeminiAdapter(GEMINI_KEY_MANAGER, candidate_data)
     return GEMINI_KEY_MANAGER.get_client(index=key_index)
 
 
@@ -785,9 +789,13 @@ async def stream_decision_with_ack_first(
                 ):
                     logger.warning("Bedrock rejected cachePoint payload (%s); retrying without prompt caching", err_str[:120])
                     continue
-                logger.warning("Amazon Bedrock stream call failed (%s); falling back to Gemini rotation", bed_exc)
+                logger.warning("Amazon Bedrock stream call failed (%s)", bed_exc)
                 call_metrics["error"] = str(bed_exc)[:120]
                 break
+
+    if not can_failover_candidate_data():
+        call_metrics["total_ms"] = round((time.time() - t0) * 1000, 1)
+        return None, call_metrics
 
     # 2. Secondary: Google Gemini (3-Key Rotation)
     call_metrics["provider"] = "google"
@@ -804,7 +812,7 @@ async def stream_decision_with_ack_first(
 
     total_keys = max(GEMINI_KEY_MANAGER.key_count, 1)
     for attempt in range(total_keys):
-        gemini_client = get_gemini_client()
+        gemini_client = GEMINI_KEY_MANAGER.get_client()
         _, key_name, _ = GEMINI_KEY_MANAGER.get_current_key()
         try:
             loop = asyncio.get_running_loop()
@@ -841,7 +849,7 @@ async def stream_decision_with_ack_first(
     call_metrics["provider"] = "backup"
     call_metrics["model_name"] = OPENROUTER_MODEL
     try:
-        content, model_used = call_backup_chat_sync(
+        content, model_used = await asyncio.to_thread(call_backup_chat_sync,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

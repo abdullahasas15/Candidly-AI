@@ -597,3 +597,28 @@ def test_dynamic_llm_question_on_intro_transition():
     assert any(llm_dynamic_q in t for t in speak_texts), f"Expected dynamic question in speak texts, got: {speak_texts}"
     assert not any("While reviewing your background" in t for t in speak_texts)
 
+
+def test_tailored_followup_survives_ack_and_old_timeout():
+    s = _to_python_anchor()
+    s, _, req = _commit_and_request(s, "I used Redis to cache expensive requests.", 6000)
+    s, _ = step(s, AckReady(token=req.token, text="Understood.", action="follow_up", now_ms=6800))
+    ack_id = s.active_speech_id
+    s, _ = step(s, Tick(token=req.token, now_ms=7800))
+    assert s.awaiting_decision
+    s, effects = step(s, DecisionReady(token=req.token, decision={"action": "follow_up", "followup": "How did you invalidate the Redis cache?"}, now_ms=8200))
+    assert not any(isinstance(e, Speak) for e in effects)
+    s, effects = step(s, BotSpeechDone(speech_id=ack_id, now_ms=8500))
+    assert "Redis" in _first_speak(effects).text
+
+
+def test_continued_answer_updates_same_logical_turn_after_pause():
+    s, first, _ = _commit_and_request(_to_python_anchor(), "I built a Redis cache to handle repeated requests.", 6000)
+    first_turn = next(e.turn for e in first if isinstance(e, Persist))
+    s, _ = step(s, TurnStart(now_ms=6350))
+    s, _ = step(s, TurnEnd(text="I used TTL for expiry.", turn_id="continued", now_ms=7000))
+    s, effects = step(s, Tick(now_ms=7300))
+    turn = next(e.turn for e in effects if isinstance(e, Persist))
+    assert turn["turn_index"] == first_turn["turn_index"]
+    assert turn["answer"] == "I built a Redis cache to handle repeated requests. I used TTL for expiry."
+    restored = ConductorState.from_dict(s.to_dict())
+    assert restored.active_decision_snapshot.answer_hash == s.active_decision_snapshot.answer_hash

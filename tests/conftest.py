@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import secrets
 from urllib.parse import urlparse
 
 import pytest
@@ -23,6 +24,7 @@ if "test" not in db_name and "test" not in test_db_url.lower():
         f"'{db_name}') must contain 'test'. Refusing to run tests against a non-test database."
     )
 
+os.environ.setdefault("JWT_SECRET_KEY", secrets.token_urlsafe(48))
 os.environ["DATABASE_URL"] = test_db_url
 
 from backend.app import database as db_mod  # noqa: E402

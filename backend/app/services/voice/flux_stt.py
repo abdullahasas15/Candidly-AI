@@ -246,6 +246,7 @@ class FluxSTTClient:
         eager_eot_threshold: Optional[float] = None,
         keyterms: Optional[List[str]] = None,
         on_event: Optional[Callable[[FluxEvent], Any]] = None,
+        keep_audio_clock: bool = False,
     ) -> None:
         self.key_pool = key_pool or get_shared_key_pool()
         # Deepgram's Flux line is their latest streaming STT; flux-general-en
@@ -260,6 +261,7 @@ class FluxSTTClient:
         self.keyterms: List[str] = list(keyterms) if keyterms else []
         self.on_event = on_event
 
+        self.keep_audio_clock = keep_audio_clock
         self._audio_queue: asyncio.Queue[Optional[bytes]] = asyncio.Queue(maxsize=1000)
         self._event_queue: asyncio.Queue[FluxEvent] = asyncio.Queue()
 
@@ -476,7 +478,15 @@ class FluxSTTClient:
         """Streams audio chunks from the queue into the WebSocket."""
         try:
             while self._running:
-                chunk = await self._audio_queue.get()
+                if self.keep_audio_clock:
+                    try:
+                        chunk = await asyncio.wait_for(self._audio_queue.get(), timeout=0.24)
+                    except asyncio.TimeoutError:
+                        # The browser gates the mic during interviewer playback.
+                        # Keep the provider receiving PCM until the candidate speaks.
+                        chunk = bytes(round(self.sample_rate * 0.24) * 2)
+                else:
+                    chunk = await self._audio_queue.get()
                 if chunk is None:
                     break
                 await ws.send(chunk)

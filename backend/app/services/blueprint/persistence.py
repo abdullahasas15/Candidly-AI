@@ -16,7 +16,7 @@ from backend.app.models import (
     BlueprintQuestion,
     SessionExpectationCoverage,
 )
-from backend.app.services.blueprint.generator import generate_job_blueprint, generate_single_skill_section
+from backend.app.services.blueprint.generator import generate_job_blueprint, competency_expectations
 from backend.app.services.blueprint.contracts import SkillSectionContent
 from backend.app.services.blueprint.validator import validate_blueprint
 
@@ -339,6 +339,7 @@ async def update_or_fork_job_blueprint(
     # Apply expectation caps to updated sections
     from backend.app.services.blueprint.generator import _apply_expectation_caps
     for s in updated_sections:
+        s.pop("questions", None)
         if s.get("expectations"):
             s["expectations"] = _apply_expectation_caps(s["expectations"])
 
@@ -498,69 +499,11 @@ async def regenerate_blueprint_section(
         },
     }
 
-    # Generate fresh section content
-    gen_result = await generate_single_skill_section(
-        job_title=job.job_title,
-        seniority_level=job.seniority_level or "Mid-Level (L4)",
-        skill_info=skill_dict,
-        section_index=target_sec.order_index,
-        job_description=job.job_description or "",
-    )
-    new_content: SkillSectionContent = gen_result["content"]
-
-    # Serialize current blueprint to dicts
     serialized = serialize_blueprint(bp, current_job=job)
-    for s in serialized["sections"]:
-        if s["id"] == section_id:
-            s["expectations"] = [
-                {
-                    "expectation_text": e.expectation_text,
-                    "source_rubric_level": e.source_rubric_level,
-                    "importance": e.importance,
-                }
-                for e in new_content.expectations
-            ]
-            q_list = [
-                {
-                    "question_role": "anchor",
-                    "question_text": new_content.anchor_question.question_text,
-                    "target_expectation_ids": [],
-                    "source": "llm",
-                },
-            ]
-            if getattr(new_content, "anchor_alt_question", None) and new_content.anchor_alt_question.question_text:
-                q_list.append({
-                    "question_role": "anchor_alt",
-                    "question_text": new_content.anchor_alt_question.question_text,
-                    "trigger_condition": new_content.anchor_alt_question.trigger_condition,
-                    "target_expectation_ids": [],
-                    "source": "llm",
-                })
-            q_list.append({
-                "question_role": "escalation",
-                "question_text": new_content.escalation_question.question_text,
-                "trigger_condition": new_content.escalation_question.trigger_condition,
-                "target_expectation_ids": [],
-                "source": "llm",
-            })
-            for p in new_content.probes:
-                q_list.append({
-                    "question_role": "probe",
-                    "question_text": p.question_text,
-                    "trigger_condition": p.trigger_condition,
-                    "target_expectation_ids": [],
-                    "source": "llm",
-                })
-            s["questions"] = q_list
+    for section in serialized["sections"]:
+        if section["id"] == section_id:
+            section["expectations"] = competency_expectations(skill_dict, job.seniority_level)
             break
-
-    # A freshly regenerated section can reintroduce an over-represented opening
-    # across the blueprint; re-run the deterministic variety repair (LLM output
-    # only — recruiter-authored manual edits are never silently reworded).
-    from backend.app.services.blueprint.generator import repair_blueprint_opening_variety
-    variety_repairs = repair_blueprint_opening_variety(serialized["sections"])
-    if variety_repairs:
-        logger.info("Opening-variety repair rewrote %d questions after section regeneration", variety_repairs)
 
     # Update or fork
     return await update_or_fork_job_blueprint(

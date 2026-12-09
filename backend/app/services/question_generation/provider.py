@@ -16,10 +16,7 @@ from .contracts import (
 )
 from .prompt_builder import build_prompt
 
-load_dotenv(
-    "/Users/mohammadabdullah/Documents/CANDIDLY AI VOICE INTERVIEW PLATFORM/.env",
-    override=True,
-)
+load_dotenv()
 
 MODEL_NAME = os.getenv("GEMINI_MODEL_PLAN", "gemini-3.8-flash")
 LIVE_MODEL_NAME = os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite")

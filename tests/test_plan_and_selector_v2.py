@@ -246,7 +246,7 @@ def test_bedrock_cachepoint_payload_and_uncached_retry(monkeypatch):
                     self.payload = payload
             return iter([Ev(c) for c in self.chunks])
 
-    async def fake_token():
+    def fake_token():
         return "tok"
 
     monkeypatch.setattr(lr, "BEDROCK_CLIENT", type("M", (), {"get_async_client": lambda self: FakeClient()})())

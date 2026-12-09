@@ -72,9 +72,7 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
     try {
       const token = getCandidateToken();
       const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
-      const url = authUser?.id
-        ? `/api/candidate/applications?user_id=${authUser.id}`
-        : (authUser?.email ? `/api/candidate/applications?email=${encodeURIComponent(authUser.email)}` : '/api/candidate/applications');
+      const url = '/api/candidate/applications';
       const res = await fetch(url, { headers });
       if (!res.ok) {
         throw new Error('Failed to load candidate applications');
@@ -104,7 +102,7 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
     const needsPoll = applications.some((app) =>
       app.interview_generation_status === 'running'
       || app.interview_generation_status === 'queued'
-      || (app.status === 'submitted' && !app.interview_ready && !app.interview_completed)
+      || (app.status === 'submitted' && app.interview_generation_status !== 'failed' && !app.interview_ready && !app.interview_completed)
     );
     if (!needsPoll) {
       pollStartRef.current = 0;
@@ -133,6 +131,23 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
     fetchApplications();
     setActivePortalTab('applications');
     setApplyingJob(null);
+  };
+
+  const retryPreparation = async () => {
+    if (!currentApp || startingInterview) return;
+    setStartingInterview(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/applications/${currentApp.id}/interview-generation`, {
+        method: 'POST', headers: { Authorization: `Bearer ${getCandidateToken()}` },
+      });
+      if (!res.ok) throw new Error((await res.json()).detail || 'Interview preparation failed.');
+      await fetchApplications(true);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setStartingInterview(false);
+    }
   };
 
   const handleStartPracticeInterview = async () => {
@@ -249,7 +264,8 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
   };
 
   const withdrawApplication = async () => {
-    const applicationId = currentApp?.id || 'all';
+    const applicationId = currentApp?.id;
+    if (!applicationId) return;
     setWithdrawing(true);
     setError(null);
     const token = getCandidateToken();
@@ -263,7 +279,7 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
         setError(payload.detail || 'Unable to withdraw application.');
         return;
       }
-      setApplications([]);
+      setApplications((items) => items.filter((item) => item.id !== applicationId));
       setActivePortalTab('browse');
       setWithdrawalOpen(false);
       setPreflightOpen(false);
@@ -601,8 +617,8 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setPreflightOpen(true)}
-                          disabled={!currentApp?.interview_ready}
+                          onClick={currentApp?.interview_generation_status === 'failed' ? retryPreparation : () => setPreflightOpen(true)}
+                          disabled={startingInterview || (!currentApp?.interview_ready && currentApp?.interview_generation_status !== 'failed')}
                           className="inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-black font-semibold text-sm shadow-xl shadow-teal-500/20 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed hover:-translate-y-0.5"
                         >
                           <Play className="w-4 h-4 fill-black" />
@@ -611,7 +627,7 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
                               ? 'Resume Interview'
                               : currentApp?.interview_ready
                               ? 'Start Interview'
-                              : 'Preparing Interview...'}
+                              : currentApp?.interview_generation_status === 'failed' ? 'Retry preparation' : 'Preparing Interview...'}
                           </span>
                         </button>
                       )}

@@ -1410,7 +1410,7 @@ export default function PreFlightCheckModal({
               />
               <span className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 <strong className="font-bold text-slate-900 dark:text-white">Integrity & Privacy Notice:</strong>{' '}
-                I consent to lightweight session integrity monitoring (tab switches, window focus, clipboard paste, camera/mic status, and single-face presence checks) during this live interview. Full audio/video recording is <strong>OFF by default</strong> — only text transcripts and integrity timestamps are stored for evaluation.
+                I agree to microphone audio being processed for live transcription and to my interview transcript being saved with my application.
               </span>
             </label>
           </div>

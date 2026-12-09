@@ -1,6 +1,14 @@
 from pydantic import BaseModel, Field, field_validator, ConfigDict
-from typing import List, Optional, Any, Dict
+from typing import Literal, List, Optional, Any, Dict
 from datetime import datetime
+
+class DemoRequestCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=150)
+    work_email: str = Field(max_length=150, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+    company: str = Field(min_length=1, max_length=150)
+    monthly_volume: str = Field(min_length=1, max_length=32)
+
 
 class SkillCreate(BaseModel):
     name: str
@@ -239,10 +247,10 @@ class AuditEventResponse(BaseModel):
 
 
 class UserCreate(BaseModel):
-    email: str
+    email: str = Field(min_length=3, max_length=150, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
     password: str = Field(..., min_length=8)
     full_name: str
-    role: str = "recruiter" # 'recruiter' or 'candidate'
+    role: Literal["recruiter", "candidate"] = "recruiter"
     company_name: Optional[str] = None
     headline: Optional[str] = None
 

@@ -22,7 +22,6 @@ export default function BlueprintReviewEditor({
   const [regeneratingSectionId, setRegeneratingSectionId] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
-  const [viewMode, setViewMode] = useState('sections'); // 'sections' | 'script_preview'
   const [confirmWarningModal, setConfirmWarningModal] = useState(false);
   const [budgetPreview, setBudgetPreview] = useState(null);
   const [taskState, setTaskState] = useState(null);
@@ -249,25 +248,6 @@ export default function BlueprintReviewEditor({
   };
 
   // Add custom Recruiter Anchor question
-  const handleAddRecruiterAnchor = (secIdx) => {
-    if (!blueprint?.sections) return;
-    const sections = JSON.parse(JSON.stringify(blueprint.sections));
-    const sec = sections[secIdx];
-    if (!sec) return;
-
-    sec.questions = sec.questions || [];
-    sec.questions.push({
-      question_role: 'anchor',
-      question_text: 'Describe a complex scenario where you applied this skill in production.',
-      source: 'recruiter',
-      target_expectation_ids: (sec.expectations || []).map((e) => e.id),
-      order_index: sec.questions.length
-    });
-
-    saveSections(sections);
-  };
-
-  // Add Expectation
   const handleAddExpectation = (secIdx) => {
     if (!blueprint?.sections) return;
     const sections = JSON.parse(JSON.stringify(blueprint.sections));
@@ -308,48 +288,6 @@ export default function BlueprintReviewEditor({
   };
 
   // Update Question text / triggers
-  const handleUpdateQuestion = (secIdx, qIdx, field, val) => {
-    if (!blueprint?.sections) return;
-    const sections = JSON.parse(JSON.stringify(blueprint.sections));
-    const sec = sections[secIdx];
-    if (!sec || !sec.questions[qIdx]) return;
-
-    sec.questions[qIdx][field] = val;
-    setBlueprint({ ...blueprint, sections });
-  };
-
-  // Add Probe to Section
-  const handleAddProbe = (secIdx) => {
-    if (!blueprint?.sections) return;
-    const sections = JSON.parse(JSON.stringify(blueprint.sections));
-    const sec = sections[secIdx];
-    if (!sec) return;
-
-    sec.questions = sec.questions || [];
-    sec.questions.push({
-      question_role: 'probe',
-      question_text: 'What trade-offs did you consider when making this design choice?',
-      trigger_condition: 'If candidate skips edge cases or gives an ambiguous explanation.',
-      source: 'llm',
-      target_expectation_ids: [],
-      order_index: sec.questions.length
-    });
-
-    saveSections(sections);
-  };
-
-  // Remove Question
-  const handleRemoveQuestion = (secIdx, qIdx) => {
-    if (!blueprint?.sections) return;
-    const sections = JSON.parse(JSON.stringify(blueprint.sections));
-    const sec = sections[secIdx];
-    if (!sec) return;
-
-    sec.questions.splice(qIdx, 1);
-    saveSections(sections);
-  };
-
-  // Update Section allocated minutes
   const handleUpdateSectionMinutes = (secIdx, minutes) => {
     if (!blueprint?.sections) return;
     const sections = JSON.parse(JSON.stringify(blueprint.sections));
@@ -555,31 +493,6 @@ export default function BlueprintReviewEditor({
             )}
           </div>
 
-          {/* View mode toggle */}
-          <div className="flex items-center gap-1 bg-[#18181B] p-1 rounded-2xl border border-white/[0.08] text-xs font-bold">
-            <button
-              type="button"
-              onClick={() => setViewMode('sections')}
-              className={`px-3 py-1.5 rounded-xl transition-all ${
-                viewMode === 'sections'
-                  ? 'bg-teal-500 text-black shadow-sm'
-                  : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              Sections & Rubrics
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('script_preview')}
-              className={`px-3 py-1.5 rounded-xl transition-all ${
-                viewMode === 'script_preview'
-                  ? 'bg-teal-500 text-black shadow-sm'
-                  : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              Spoken Script Preview
-            </button>
-          </div>
         </div>
 
         {/* Time Budget Meter */}
@@ -672,133 +585,6 @@ export default function BlueprintReviewEditor({
         )}
       </div>
 
-      {/* VIEW MODE 1: Static Spoken Script Preview */}
-      {viewMode === 'script_preview' && (
-        <div className="space-y-4">
-          <div className="p-4 rounded-2xl bg-teal-500/10 border border-teal-500/20 text-xs text-teal-200 font-medium space-y-1">
-            <p className="font-bold flex items-center gap-1.5 text-teal-300">
-              <FileText className="w-4 h-4" />
-              <span>Static Spoken Interview Script Preview</span>
-            </p>
-            <p className="text-[11px] opacity-80">
-              This preview shows the exact spoken narrative the autonomous AI interviewer will deliver: seamless transitions, calibrated anchors, escalation routes, and closing remarks.
-            </p>
-          </div>
-
-          {blueprint.sections?.map((sec, idx) => {
-            const isFixed = sec.section_type === 'welcome' || sec.section_type === 'closing';
-            const anchorQ = sec.questions?.find((q) => q.question_role === 'anchor');
-            const escQ = sec.questions?.find((q) => q.question_role === 'escalation');
-            const probes = sec.questions?.filter((q) => q.question_role === 'probe') || [];
-
-            return (
-              <div
-                key={sec.id || idx}
-                className="p-5 rounded-3xl bg-[#0A0A0B] border border-white/[0.08] shadow-sm space-y-3"
-              >
-                <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
-                  <div className="flex items-center gap-2">
-                    <span className="w-6 h-6 rounded-lg bg-teal-500/10 text-teal-400 font-black text-xs flex items-center justify-center">
-                      {idx + 1}
-                    </span>
-                    <h4 className="text-sm font-black text-white">
-                      {sec.title}
-                    </h4>
-                  </div>
-                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#18181B] text-zinc-300">
-                    {sec.allocated_minutes} minutes
-                  </span>
-                </div>
-
-                {/* Spoken script content */}
-                {sec.section_type === 'welcome' && (
-                  <div className="p-3.5 rounded-2xl bg-[#111113] border border-white/[0.08] text-xs text-zinc-300 space-y-2">
-                    <p className="font-bold text-zinc-500 uppercase text-[10px]">Spoken Welcome & Agenda</p>
-                    <p className="italic leading-relaxed">
-                      "{sec.welcome_script || `Hello! Welcome to your interview for ${job?.job_title || 'this role'}. We have ${job?.interview_duration_mins || 20} minutes today. We'll start with a brief introduction, dive into your technical competencies, and reserve time for your questions.`}"
-                    </p>
-                  </div>
-                )}
-
-                {sec.section_type === 'closing' && (
-                  <div className="p-3.5 rounded-2xl bg-[#111113] border border-white/[0.08] text-xs text-zinc-300 space-y-2">
-                    <p className="font-bold text-zinc-500 uppercase text-[10px]">Spoken Closing & Candidate Q&A</p>
-                    <p className="italic leading-relaxed">
-                      "{sec.closing_script || 'Thank you for walking us through your experience! We now have a few minutes for any questions you would like to ask us about the role, team, or architecture.'}"
-                    </p>
-                  </div>
-                )}
-
-                {!isFixed && (
-                  <div className="space-y-3 text-xs">
-                    {/* Spoken Transition */}
-                    <div className="p-3 rounded-2xl bg-[#111113] border border-white/[0.08] space-y-1">
-                      <span className="text-[10px] font-bold uppercase text-zinc-400">Natural Verbal Transition</span>
-                      <p className="italic text-zinc-300">
-                        "Now, let's turn our attention to {sec.skill_name}. I'd like to explore how you approach architecture and problem solving in this domain."
-                      </p>
-                    </div>
-
-                    {/* Calibrated Anchor */}
-                    {anchorQ && (
-                      <div className="p-3.5 rounded-2xl bg-teal-500/10 border border-teal-500/20 space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-black uppercase text-teal-400">
-                            Spoken Anchor Question ({anchorQ.source === 'recruiter' ? 'Recruiter-Authored' : 'AI-Calibrated'})
-                          </span>
-                          <span className="text-[10px] text-zinc-400 font-semibold">{anchorQ.word_count || 0} words</span>
-                        </div>
-                        <p className="font-bold text-white leading-relaxed">
-                          "{anchorQ.question_text}"
-                        </p>
-                      </div>
-                    )}
-
-                    {/* Escalation Path */}
-                    {escQ && (
-                      <div className="p-3 rounded-2xl bg-purple-950/20 border border-purple-900/40 space-y-1">
-                        <span className="text-[10px] font-black uppercase text-purple-400">
-                          Senior Escalation Path (If candidate shows strong L4+ mastery)
-                        </span>
-                        <p className="italic text-zinc-300">
-                          "{escQ.question_text}"
-                        </p>
-                      </div>
-                    )}
-
-                    {/* Dynamic Probes */}
-                    {probes.length > 0 && (
-                      <div className="space-y-2 pt-1">
-                        <span className="text-[10px] font-black uppercase text-zinc-400 block">
-                          Calibrated Follow-Up Probes ({probes.length})
-                        </span>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          {probes.map((pr, pIdx) => (
-                            <div
-                              key={pIdx}
-                              className="p-2.5 rounded-xl bg-[#111113] border border-white/[0.08] text-[11px] space-y-1"
-                            >
-                              <p className="font-semibold text-zinc-200">"{pr.question_text}"</p>
-                              {pr.trigger_condition && (
-                                <p className="text-[10px] text-amber-400 font-medium">
-                                  Trigger: {pr.trigger_condition}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* VIEW MODE 2: Sections & Rubrics Editor */}
-      {viewMode === 'sections' && (
         <div className="space-y-4">
           {(!blueprint.sections || blueprint.sections.length === 0) ? (
             <div className="p-8 text-center space-y-4 bg-[#111113] rounded-3xl border border-dashed border-zinc-800">
@@ -903,7 +689,7 @@ export default function BlueprintReviewEditor({
                           disabled={isRegenerating || saving}
                           onClick={() => handleRegenerateSection(sec.id)}
                           className="p-1.5 rounded-xl border border-white/[0.08] text-zinc-300 hover:bg-[#18181B] hover:text-teal-400 transition-colors disabled:opacity-40"
-                          title="Regenerate this section with Gemini"
+                          title="Restore expectations from the job rubrics"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${isRegenerating ? 'animate-spin text-teal-400' : ''}`} />
                         </button>
@@ -984,106 +770,6 @@ export default function BlueprintReviewEditor({
                       </div>
                     </div>
 
-                    {/* 2. Questions (Anchor, Escalation, Probes) */}
-                    <div className="space-y-3 pt-2 border-t border-white/[0.08]">
-                      <div className="flex items-center justify-between">
-                        <label className="font-bold text-zinc-300 text-[11px] uppercase tracking-wider">
-                          Questions & Probing Tree
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleAddRecruiterAnchor(sIdx)}
-                            className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400 hover:underline"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>Add My Custom Anchor</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleAddProbe(sIdx)}
-                            className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-400 hover:underline"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>Add Probe</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="space-y-2.5">
-                        {sec.questions?.map((q, qIdx) => {
-                          const isAnchor = q.question_role === 'anchor';
-                          const isEsc = q.question_role === 'escalation';
-
-                          return (
-                            <div
-                              key={q.id || qIdx}
-                              className={`p-3 rounded-2xl border space-y-2 ${
-                                isAnchor
-                                  ? 'bg-teal-500/10 border-teal-500/30'
-                                  : isEsc
-                                  ? 'bg-purple-950/20 border-purple-900/60'
-                                  : 'bg-[#111113] border-white/[0.08]'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-1.5">
-                                  <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
-                                    isAnchor
-                                      ? 'bg-teal-500 text-black'
-                                      : isEsc
-                                      ? 'bg-purple-600 text-white'
-                                      : 'bg-[#27272A] text-zinc-300'
-                                  }`}>
-                                    {q.question_role}
-                                  </span>
-
-                                  {q.source === 'recruiter' && (
-                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800">
-                                      Recruiter Authored
-                                    </span>
-                                  )}
-                                </div>
-
-                                {!isAnchor && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveQuestion(sIdx, qIdx)}
-                                    className="p-1 text-zinc-500 hover:text-rose-400"
-                                  >
-                                    <Trash2 className="w-3 h-3" />
-                                  </button>
-                                )}
-                              </div>
-
-                              <textarea
-                                rows={2}
-                                value={q.question_text}
-                                onChange={(e) => handleUpdateQuestion(sIdx, qIdx, 'question_text', e.target.value)}
-                                onBlur={() => saveSections(blueprint.sections)}
-                                className="w-full p-2.5 rounded-xl bg-[#18181B] border border-white/[0.08] text-xs text-white focus:outline-none focus:border-teal-500/50"
-                              />
-
-                              {q.question_role === 'probe' && (
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[10px] font-bold text-amber-400 whitespace-nowrap">
-                                    Trigger Condition:
-                                  </span>
-                                  <input
-                                    type="text"
-                                    value={q.trigger_condition || ''}
-                                    placeholder="e.g. If candidate skips memory bounds or trade-offs"
-                                    onChange={(e) => handleUpdateQuestion(sIdx, qIdx, 'trigger_condition', e.target.value)}
-                                    onBlur={() => saveSections(blueprint.sections)}
-                                    className="flex-1 px-2.5 py-1 rounded-lg bg-[#18181B] border border-white/[0.08] text-[11px] text-white focus:outline-none focus:border-teal-500/50"
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
                   </div>
                 )}
               </div>
@@ -1091,7 +777,6 @@ export default function BlueprintReviewEditor({
           })
           )}
         </div>
-      )}
 
       {/* Bottom Sticky Action Strip */}
       <div className="sticky bottom-0 p-4 rounded-3xl bg-[#0A0A0B]/95 backdrop-blur-md border border-white/[0.08] shadow-2xl flex items-center justify-between gap-4">

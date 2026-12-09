@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { PLAYBACK_WORKLET_CODE } from '../audioWorklet';
+import { CAPTURE_WORKLET_CODE, PLAYBACK_WORKLET_CODE } from '../audioWorklet';
 
 function instantiatePlaybackProcessor({ sampleRate = 24000 } = {}) {
   const registeredProcessors = {};
@@ -52,7 +52,7 @@ describe('PlaybackProcessor Runtime Tests', () => {
   it('resets prebuffer cleanly when transitioning between two speech IDs', () => {
     const processor = instantiatePlaybackProcessor();
 
-    // 1. First speech: feed 6000 samples (> 5400 threshold)
+    // 1. First speech: feed 6000 samples (> 2880 threshold)
     feedChunk(processor, 'speech_1', 6000);
     expect(processor.hasStarted).toBe(false);
 
@@ -65,7 +65,7 @@ describe('PlaybackProcessor Runtime Tests', () => {
       speechId: 'speech_1',
     });
 
-    // 2. Second speech arrives: feed only 1000 samples (< 5400 threshold)
+    // 2. Second speech arrives: feed only 1000 samples (< 2880 threshold)
     feedChunk(processor, 'speech_2', 1000);
     expect(processor.currentSpeechId).toBe('speech_2');
     expect(processor.hasStarted).toBe(false); // Cleanly reset
@@ -79,7 +79,7 @@ describe('PlaybackProcessor Runtime Tests', () => {
       speechId: 'speech_2',
     });
 
-    // Feed remaining samples (4500 samples -> total 5500 > 5400)
+    // Feed remaining samples (4500 samples -> total 5500 > 2880)
     feedChunk(processor, 'speech_2', 4500);
     runProcess(processor, 128);
     expect(processor.hasStarted).toBe(true);
@@ -89,7 +89,7 @@ describe('PlaybackProcessor Runtime Tests', () => {
     });
   });
 
-  it('handles transient underrun without resetting hasStarted or requiring 225ms prebuffer mid-sentence', () => {
+  it('refills after an underrun without issuing a second playback start', () => {
     const processor = instantiatePlaybackProcessor();
 
     // Start speech with 5500 samples
@@ -113,11 +113,13 @@ describe('PlaybackProcessor Runtime Tests', () => {
     );
     expect(drainedCalls.length).toBe(0);
 
-    // Next chunk arrives mid-sentence (only 256 samples, far below the 5400 threshold)
+    // Next chunk arrives mid-sentence (only 256 samples, far below the 2880 threshold)
     feedChunk(processor, 'speech_turn_1', 256, 25000);
+    expect(runProcess(processor, 128).out[0]).toBe(0);
+    feedChunk(processor, 'speech_turn_1', 2880, 25000);
     const { out: resumeOut } = runProcess(processor, 128);
 
-    // Audio plays immediately without re-buffering 5400 samples
+    // The first samples after the gap are preserved.
     expect(resumeOut[0]).not.toBe(0);
     expect(resumeOut[0]).toBeCloseTo(25000 / 32768.0, 3);
   });
@@ -178,4 +180,28 @@ describe('PlaybackProcessor Runtime Tests', () => {
     expect(out.every((s) => s === 0)).toBe(true);
     expect(processor.hasStarted).toBe(false);
   });
+});
+
+it.each([44100, 48000])('keeps one second of microphone samples at %i Hz', (rate) => {
+  let Processor;
+  const messages = [];
+  const Base = class { port = { postMessage: msg => messages.push(msg) }; };
+  new Function('AudioWorkletProcessor', 'sampleRate', 'registerProcessor', CAPTURE_WORKLET_CODE)(
+    Base, rate, (_, cls) => { Processor = cls; }
+  );
+  const mic = new Processor();
+  for (let i = 0; i < rate; i += 128) {
+    mic.process([[new Float32Array(Math.min(128, rate - i))]]);
+  }
+  const sent = messages.filter(m => m.type === 'pcm_chunk').length * 480;
+  expect(sent + mic.bufferIdx).toBe(16000);
+});
+
+it('starts on 120 ms of PCM and ignores completion for an older speech', () => {
+  const p = instantiatePlaybackProcessor();
+  feedChunk(p, 'current', 2879);
+  p.port.onmessage({ data: { type: 'tts_done', speechId: 'older' } });
+  expect(runProcess(p).out[0]).toBe(0);
+  feedChunk(p, 'current', 1);
+  expect(runProcess(p).out[0]).toBeGreaterThan(0);
 });

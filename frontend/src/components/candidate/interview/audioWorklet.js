@@ -4,12 +4,15 @@
  * and Aura-2 TTS playback (24kHz PCM16) with ring-buffering.
  */
 
-const CAPTURE_WORKLET_CODE = `
+export const CAPTURE_WORKLET_CODE = `
 class CaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.buffer = new Int16Array(480);
     this.bufferIdx = 0;
+    this.resamplePhase = 0;
+    this.inputSum = 0;
+    this.inputCount = 0;
     this.sampleCount = 0;
     this.energySum = 0;
   }
@@ -18,13 +21,18 @@ class CaptureProcessor extends AudioWorkletProcessor {
     if (!input || !input[0]) return true;
     const channel = input[0];
 
-    // Downsample from Context sampleRate to 16,000 Hz
-    const ratio = 16000 / sampleRate;
-    const outLength = Math.floor(channel.length * ratio);
-
-    for (let i = 0; i < outLength; i++) {
-      const srcIdx = Math.floor(i / ratio);
-      const s = Math.max(-1, Math.min(1, channel[srcIdx]));
+    // Carry fractional samples across the browser's render blocks.
+    let outLength = 0;
+    for (let i = 0; i < channel.length; i++) {
+      this.inputSum += channel[i];
+      this.inputCount++;
+      this.resamplePhase += 16000;
+      if (this.resamplePhase < sampleRate) continue;
+      this.resamplePhase -= sampleRate;
+      outLength++;
+      const s = Math.max(-1, Math.min(1, this.inputSum / this.inputCount));
+      this.inputSum = 0;
+      this.inputCount = 0;
       const val = s < 0 ? s * 0x8000 : s * 0x7FFF;
       this.energySum += Math.abs(s);
       this.buffer[this.bufferIdx++] = val;
@@ -62,9 +70,11 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this.isTtsDone = false;
     this.currentSpeechId = null;
     this.sampleRatio = 24000 / sampleRate; // Aura-2 is 24kHz
-    this.prebufferSamples = 5400; // 225ms at 24kHz
+    this.prebufferSamples = 2880; // 120ms at 24kHz
     this.resamplePos = 0;
     this.levelEmitCounter = 0;
+    this.speechStart = 0;
+    this.needsRefill = false;
 
     this.port.onmessage = (e) => {
       const { type, speechId, pcm16 } = e.data;
@@ -74,6 +84,9 @@ class PlaybackProcessor extends AudioWorkletProcessor {
           this.hasStarted = false;
           this.isTtsDone = false;
           this.readIdx = this.writeIdx;
+          this.speechStart = this.readIdx;
+          this.needsRefill = false;
+          this.resamplePos = 0;
         }
         const arr = new Int16Array(pcm16);
         for (let i = 0; i < arr.length; i++) {
@@ -90,6 +103,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this.hasStarted = false;
         this.isTtsDone = false;
       } else if (type === 'tts_done') {
+        if (speechId && speechId !== this.currentSpeechId) return;
         this.isTtsDone = true;
         if (this.writeIdx - this.readIdx <= 0) {
           this.hasStarted = false;
@@ -109,13 +123,15 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     const out = outputs[0][0];
     const buffered = this.writeIdx - this.readIdx;
 
-    // Pre-buffer threshold: 225ms at 24kHz is 5400 samples, or start immediately if tts_done
+    // Pre-buffer threshold: 120ms at 24kHz is 2880 samples, or start immediately if tts_done
     if (!this.hasStarted && (buffered >= this.prebufferSamples || (this.isTtsDone && buffered > 0))) {
       this.hasStarted = true;
       this.port.postMessage({ type: 'playback_started', speechId: this.currentSpeechId });
     }
 
-    if (this.hasStarted && buffered > 0) {
+    if (this.hasStarted && !buffered && !this.isTtsDone) this.needsRefill = true;
+    if (this.needsRefill && (buffered >= this.prebufferSamples || this.isTtsDone)) this.needsRefill = false;
+    if (this.hasStarted && buffered > 0 && !this.needsRefill) {
       let sumSq = 0;
       for (let i = 0; i < out.length; i++) {
         if (this.readIdx < this.writeIdx) {
@@ -134,9 +150,10 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       }
 
       this.levelEmitCounter++;
-      if (this.levelEmitCounter % 3 === 0) {
+      if (this.levelEmitCounter % 12 === 0) {
         const rms = Math.sqrt(sumSq / out.length);
-        this.port.postMessage({ type: 'bot_level', level: Math.min(1, rms * 3.5) });
+        this.port.postMessage({ type: 'bot_level', level: Math.min(1, rms * 3.5), speechId: this.currentSpeechId,
+          played: this.readIdx - this.speechStart, total: this.isTtsDone ? this.writeIdx - this.speechStart : 0 });
       }
 
       if (this.readIdx >= this.writeIdx && this.isTtsDone) {
@@ -165,6 +182,7 @@ export async function initAudioPipeline({
   audioCtx,
   micStream,
   onPcmChunk,
+  onPlaybackProgress,
   onPlaybackStarted,
   onPlaybackEnded,
   onPlaybackDrained,
@@ -243,6 +261,7 @@ export async function initAudioPipeline({
       onPlaybackEnded(speechId);
     } else if (type === 'bot_level' && onBotLevel) {
       onBotLevel(level);
+      onPlaybackProgress?.(speechId, e.data.played, e.data.total);
     }
   };
 

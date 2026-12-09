@@ -12,7 +12,7 @@ import re
 import time
 import uuid
 from dotenv import load_dotenv
-load_dotenv(override=True)
+load_dotenv()
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
@@ -20,20 +20,21 @@ from fastapi import BackgroundTasks, FastAPI, Depends, HTTPException, status, Fi
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import delete, select, text, update, or_
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, delete, select, text, update, or_
 from sqlalchemy.orm import selectinload
 
-from backend.app.database import engine, Base, get_db, AsyncSessionLocal
+from backend.app.database import engine, Base, get_db, AsyncSessionLocal, resource_lease, try_transaction_lock
 from backend.app.models import (
     JobPosting, JobSkill, JobCertification, JobCustomQuestion, JobQuestionPlan, RoleTemplate,
-    User, CandidateApplication, JobApplication, CandidateResume, ResumeDiscrepancyFlag, CandidateIdVerification,
+    DemoRequest, User, CandidateApplication, JobApplication, CandidateResume, ResumeDiscrepancyFlag, CandidateIdVerification,
     InterviewSession, InterviewQuestion, InterviewGenerationRun, InterviewTranscriptTurn, AuditEvent,
     InterviewEvaluation, InterviewSkillScore, InterviewIntegrityEvent, InterviewFeedback,
     InterviewBlueprint, BlueprintSection, BlueprintExpectation, BlueprintQuestion,
     CandidatePersonalization, SessionExpectationCoverage,
 )
 from backend.app.schemas import (
-    JobCreate, JobResponse, RoleTemplateResponse, UserCreate, UserLogin, UserResponse, CandidateApplicationResponse,
+    DemoRequestCreate, JobCreate, JobResponse, RoleTemplateResponse, UserCreate, UserLogin, UserResponse, CandidateApplicationResponse,
     JobApplicationCreate, JobApplicationUpdate, JobApplicationResponse, JobApplicationListItem,
     CandidateResumeResponse, ResumeDiscrepancyFlagResponse, CandidateIdVerificationResponse,
     TokenResponse, InterviewSessionCreate, InterviewSessionResponse,
@@ -83,6 +84,7 @@ from backend.app.services.blueprint.contracts import (
 )
 from backend.app.services.interview_v2.finalizer import (
     finalize_interview_session,
+    evaluation_enabled,
     sweep_pending_evaluations,
 )
 import logging
@@ -212,10 +214,6 @@ async def _run_blueprint_generation_background(
         task.updated_at = time.time()
 
 
-load_dotenv(
-    "/Users/mohammadabdullah/Documents/CANDIDLY AI VOICE INTERVIEW PLATFORM/.env",
-    override=True,
-)
 
 
 async def record_audit(
@@ -274,7 +272,8 @@ async def lifespan(app: FastAPI):
             ]
             for mig in migrations:
                 try:
-                    await conn.execute(text(mig))
+                    async with conn.begin_nested():
+                        await conn.execute(text(mig))
                 except Exception:
                     pass
     except (ConnectionRefusedError, OSError) as e:
@@ -288,33 +287,6 @@ async def lifespan(app: FastAPI):
         )
         raise
 
-    # Check Gemini AI provider connectivity
-    try:
-        ai_health = await asyncio.to_thread(check_ai_provider_health)
-        if ai_health.get("status") == "ok":
-            logger.info("✓ Gemini AI provider online (%sms, key: %s)", ai_health.get("latency_ms"), ai_health.get("key_source"))
-        else:
-            logger.error(
-                "\n" + "=" * 75 + "\n"
-                "CRITICAL: GEMINI AI PROVIDER UNREACHABLE OR API KEY INVALID!\n"
-                f"Error: {ai_health.get('error')}\n"
-                "Check GEMINI_API_KEY in your .env file or run scripts/check_gemini.py.\n"
-                "=" * 75 + "\n"
-            )
-    except Exception as exc:
-        logger.error("Failed to check Gemini AI provider health: %s", exc)
-
-    # Verify backup provider (OpenRouter/NVIDIA) structured output support
-    try:
-        from backend.app.services.llm_router import verify_backup_structured_output
-        bk_check = await asyncio.to_thread(verify_backup_structured_output)
-        if bk_check.get("supported"):
-            logger.info("✓ Backup provider (OpenRouter/NVIDIA) structured output verified on %s", bk_check.get("model"))
-        else:
-            logger.warning("⚠ Backup provider structured output check: %s", bk_check.get("error") or bk_check.get("reason"))
-    except Exception as exc:
-        logger.warning("Failed to verify backup provider structured output: %s", exc)
-
     # Seed & verify Role Templates
     try:
         from backend.app.services.role_templates import load_role_templates
@@ -323,23 +295,6 @@ async def lifespan(app: FastAPI):
         logger.info("✓ Role templates loaded and verified.")
     except Exception as exc:
         logger.error("Failed to load role templates: %s", exc)
-
-    # Warm up local voice models (Parakeet, Kokoro, Silero VAD, Smart Turn v3, Gemini client) in background
-    if os.getenv("SKIP_VOICE_WARMUP", "").lower() not in {"1", "true", "yes"}:
-        asyncio.create_task(warmup_voice_models())
-
-    # Multi-worker guard: live runner state (ACTIVE_RUNNERS / SESSION_STATE_CACHE /
-    # disconnect-grace tasks) is process-local. Running more than one worker per
-    # instance without sticky WebSocket routing breaks reconnect resume and grace
-    # cancellation; the DB-backed ticket store alone is cross-worker safe.
-    web_concurrency = os.getenv("WEB_CONCURRENCY", "")
-    if web_concurrency.isdigit() and int(web_concurrency) > 1:
-        logger.warning(
-            "WEB_CONCURRENCY=%s detected. The live interview engine keeps per-session runner "
-            "state in-process. Run exactly ONE worker per instance (scale horizontally with a "
-            "sticky-routing load balancer) or reconnects and disconnect-grace cancels will misbehave.",
-            web_concurrency,
-        )
 
     # Periodic sweeper: re-run evaluations stuck in pending (lost background task
     # after restart, or a failed judge attempt) so scorecards never hang forever.
@@ -351,11 +306,12 @@ async def lifespan(app: FastAPI):
             except Exception:
                 logger.exception("Evaluation sweeper loop error")
 
-    sweeper_task = asyncio.create_task(_evaluation_sweeper_loop())
+    sweeper_task = asyncio.create_task(_evaluation_sweeper_loop()) if evaluation_enabled() else None
 
     yield
 
-    sweeper_task.cancel()
+    if sweeper_task:
+        sweeper_task.cancel()
     await engine.dispose()
 
 
@@ -369,7 +325,14 @@ async def _generate_application_questions(application_id: str) -> None:
 
 
 async def _run_candidate_personalization(application_id: str) -> None:
+    async with resource_lease("prepare:" + application_id) as acquired:
+        if acquired:
+            await _prepare_candidate_application(application_id)
+
+
+async def _prepare_candidate_application(application_id: str) -> None:
     """Run candidate personalization and materialize blueprint interview session off-request (R3.1/R3.2/R3.3)."""
+    run_id = None
     try:
         async with AsyncSessionLocal() as db:
             app_stmt = (
@@ -390,6 +353,19 @@ async def _run_candidate_personalization(application_id: str) -> None:
                 from backend.app.services.interview.personalization import generate_candidate_personalization
                 from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
 
+                latest = await db.scalar(select(InterviewSession).where(
+                    InterviewSession.application_id == application.id
+                ).order_by(InterviewSession.created_at.desc()).limit(1))
+                if latest and (latest.started_at or (latest.runtime_state or {}).get("script_plan")):
+                    return
+                run = InterviewGenerationRun(
+                    application_id=application.id, job_id=job.id, status="running",
+                    prompt_template_version="r3_blueprint", input_snapshot_hash="blueprint_" + str(job.active_blueprint_id),
+                    model_name=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash"),
+                )
+                db.add(run)
+                await db.commit()
+                run_id = run.id
                 # 1. Non-blocking candidate personalization
                 await generate_candidate_personalization(application.id, db)
 
@@ -417,28 +393,8 @@ async def _run_candidate_personalization(application_id: str) -> None:
                 # 3. Ensure authoritative ScriptPlan and synchronized question rows
                 await ensure_session_script_plan(db, session)
 
-                # 4. Record succeeded run so CandidateDashboard is_ready checks pass immediately
-                run_stmt = (
-                    select(InterviewGenerationRun)
-                    .where(InterviewGenerationRun.application_id == application.id)
-                    .order_by(InterviewGenerationRun.created_at.desc())
-                )
-                run = (await db.execute(run_stmt)).scalars().first()
-                if not run:
-                    run = InterviewGenerationRun(
-                        application_id=application.id,
-                        job_id=job.id,
-                        status="succeeded",
-                        model_name=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash"),
-                        prompt_template_version="r3_blueprint",
-                        input_snapshot_hash="blueprint_" + str(job.active_blueprint_id),
-                        completed_at=datetime.utcnow(),
-                    )
-                    db.add(run)
-                else:
-                    run.status = "succeeded"
-                    run.completed_at = datetime.utcnow()
-
+                run.status = "succeeded"
+                run.completed_at = datetime.utcnow()
                 await db.commit()
                 logger.info("Personalization and script plan ensured for app %s", application.id)
             else:
@@ -446,6 +402,11 @@ async def _run_candidate_personalization(application_id: str) -> None:
                 await generate_for_application(application_id, db)
     except Exception:
         logger.exception("Candidate personalization/plan materialization failed for application %s", application_id)
+        if run_id:
+            async with AsyncSessionLocal() as db:
+                await db.execute(update(InterviewGenerationRun).where(InterviewGenerationRun.id == run_id)
+                                 .values(status="failed", completed_at=datetime.utcnow(), failure_reason="Preparation failed"))
+                await db.commit()
 
 
 
@@ -561,7 +522,7 @@ async def _enrich_jobs_with_blueprint_status(jobs: List[JobPosting], db: AsyncSe
             job.blueprint_status = bp.status
             job.blueprint_is_stale = is_stale
             job.blueprint_has_errors = has_errors
-            job.accepts_applications = (bp.status == "approved" and not is_stale)
+            job.accepts_applications = (job.status == "active" and bp.status == "approved" and not is_stale)
         else:
             job.blueprint_status = None
             job.blueprint_is_stale = False
@@ -609,6 +570,14 @@ def _candidate_application_payload(application: JobApplication) -> dict:
             else None
         ),
     }
+
+@app.post("/api/demo-requests", status_code=201)
+async def request_demo(payload: DemoRequestCreate, db: AsyncSession = Depends(get_db)):
+    request = DemoRequest(**payload.model_dump())
+    db.add(request)
+    await db.commit()
+    return {"status": "received"}
+
 
 @app.get("/api/health")
 async def health_check():
@@ -837,7 +806,7 @@ async def create_job(
     db: AsyncSession = Depends(get_db)
 ):
     # 1. Create JobPosting instance
-    recruiter_id = current_user.id if current_user else None
+    recruiter_id = current_user.id
     job = JobPosting(
         role_key=payload.role_key or "custom",
         role_template_id=payload.role_template_id,
@@ -1015,14 +984,16 @@ async def get_job_blueprint_endpoint(
         raise HTTPException(status_code=404, detail="Job posting not found")
 
     is_recruiter = current_user and current_user.role == "recruiter"
-    if is_recruiter and job.recruiter_id and job.recruiter_id != current_user.id:
+    if not is_recruiter and job.status != "active":
+        raise HTTPException(status_code=404, detail="Job not found")
+    if is_recruiter and job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this job's blueprint."
         )
 
     bp = await get_job_blueprint(db, job_id, version=version)
-    if not bp and version is None:
+    if not bp and version is None and is_recruiter:
         try:
             bp = await ensure_job_blueprint(db, job_id)
         except Exception as exc:
@@ -1067,7 +1038,7 @@ async def generate_blueprint_for_job_endpoint(
         raise HTTPException(status_code=404, detail="Job posting not found")
 
     # Security check: Recruiter must own the job
-    if job.recruiter_id and job.recruiter_id != current_user.id:
+    if job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to generate a blueprint for this job."
@@ -1153,7 +1124,7 @@ async def get_blueprint_generation_status_endpoint(
     if not job:
         raise HTTPException(status_code=404, detail="Job posting not found")
 
-    if job.recruiter_id and job.recruiter_id != current_user.id:
+    if job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this job's blueprint status."
@@ -1220,7 +1191,7 @@ async def update_job_blueprint_endpoint(
     if not job:
         raise HTTPException(status_code=404, detail="Job posting not found")
 
-    if job.recruiter_id and job.recruiter_id != current_user.id:
+    if job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to modify this blueprint."
@@ -1255,7 +1226,7 @@ async def regenerate_blueprint_section_endpoint(
     if not job:
         raise HTTPException(status_code=404, detail="Job posting not found")
 
-    if job.recruiter_id and job.recruiter_id != current_user.id:
+    if job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to modify this blueprint."
@@ -1289,7 +1260,7 @@ async def approve_job_blueprint_endpoint(
     if not job:
         raise HTTPException(status_code=404, detail="Job posting not found")
 
-    if job.recruiter_id and job.recruiter_id != current_user.id:
+    if job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to approve a blueprint for this job."
@@ -1328,7 +1299,7 @@ async def list_job_blueprint_versions_endpoint(
     if not job:
         raise HTTPException(status_code=404, detail="Job posting not found")
 
-    if job.recruiter_id and job.recruiter_id != current_user.id:
+    if job.recruiter_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this job's blueprint history."
@@ -1358,7 +1329,7 @@ async def list_job_blueprint_versions_endpoint(
 @app.post("/api/auth/signup", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 async def signup(payload: UserCreate, db: AsyncSession = Depends(get_db)):
     # Check if user already exists
-    stmt = select(User).where(User.email.ilike(payload.email.strip()))
+    stmt = select(User).where(func.lower(User.email) == payload.email.strip().lower())
     result = await db.execute(stmt)
     existing = result.scalars().first()
     if existing:
@@ -1367,7 +1338,7 @@ async def signup(payload: UserCreate, db: AsyncSession = Depends(get_db)):
             detail="An account with this email address already exists. Please sign in instead."
         )
 
-    target_role = payload.role.lower() if payload.role in ["recruiter", "candidate"] else "candidate"
+    target_role = payload.role
 
     # Enforce company requirement for recruiters
     if target_role == "recruiter" and (not payload.company_name or not payload.company_name.strip()):
@@ -1376,7 +1347,9 @@ async def signup(payload: UserCreate, db: AsyncSession = Depends(get_db)):
             detail="Company name is required for recruiter registration."
         )
 
-    hashed_pwd = hash_password(payload.password)
+    if len(payload.password.encode()) > 72:
+        raise HTTPException(status_code=422, detail="Password must fit within 72 UTF-8 bytes")
+    hashed_pwd = await asyncio.to_thread(hash_password, payload.password)
     user = User(
         email=payload.email.strip().lower(),
         password_hash=hashed_pwd,
@@ -1387,7 +1360,11 @@ async def signup(payload: UserCreate, db: AsyncSession = Depends(get_db)):
         auth_provider="local"
     )
     db.add(user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
     await db.refresh(user)
 
     token = create_access_token({
@@ -1401,11 +1378,11 @@ async def signup(payload: UserCreate, db: AsyncSession = Depends(get_db)):
 
 @app.post("/api/auth/login", response_model=TokenResponse)
 async def login(payload: UserLogin, db: AsyncSession = Depends(get_db)):
-    stmt = select(User).where(User.email.ilike(payload.email.strip()))
+    stmt = select(User).where(func.lower(User.email) == payload.email.strip().lower())
     result = await db.execute(stmt)
     user = result.scalars().first()
 
-    if not user or not user.password_hash or not verify_password(payload.password, user.password_hash):
+    if not user or not user.password_hash or not await asyncio.to_thread(verify_password, payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password. Please check your credentials."
@@ -1425,6 +1402,22 @@ async def login(payload: UserLogin, db: AsyncSession = Depends(get_db)):
         "name": user.full_name
     })
     return TokenResponse(access_token=token, token_type="bearer", user=user)
+
+
+async def owned_interview_session(session_id: str, user: User, db: AsyncSession) -> InterviewSession:
+    stmt = select(InterviewSession).where(InterviewSession.id == session_id).options(
+        selectinload(InterviewSession.job), selectinload(InterviewSession.application),
+    )
+    if user.role == "candidate":
+        stmt = stmt.where(InterviewSession.application.has(JobApplication.candidate_id == user.id))
+    elif user.role == "recruiter":
+        stmt = stmt.where(InterviewSession.job.has(JobPosting.recruiter_id == user.id))
+    else:
+        raise HTTPException(status_code=403, detail="Interview access requires a participant account")
+    session = (await db.execute(stmt)).scalars().first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    return session
 
 
 @app.post("/api/interview-sessions", response_model=None, status_code=status.HTTP_201_CREATED)
@@ -1456,12 +1449,12 @@ async def create_interview_session(
             if payload.gemini_model_used.startswith("gemini-2.5")
             else payload.gemini_model_used
         ),
-        system_prompt_snapshot=payload.system_prompt_snapshot
+        system_prompt_snapshot=payload.system_prompt_snapshot if current_user.role == "recruiter" else None
     )
     db.add(session)
     await db.flush()
 
-    if application.job and application.job.active_blueprint_id and payload.status != "practice":
+    if application.job and application.job.active_blueprint_id:
         from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
         try:
             await ensure_session_script_plan(db, session)
@@ -1531,8 +1524,13 @@ async def get_application_interview_session(
                 .execution_options(populate_existing=True)
             )
             session = (await db.execute(session_stmt_fresh)).scalars().first()
-    elif not session:
+    else:
         if application.job and application.job.active_blueprint_id:
+            # Concurrent starts must reuse the same scheduled session.
+            await db.scalar(select(JobApplication.id).where(JobApplication.id == application_id).with_for_update())
+            existing = (await db.execute(session_stmt)).scalars().first()
+            if existing:
+                return CandidateInterviewSessionResponse.model_validate(existing).model_dump(mode="json")
             from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
             new_sess = InterviewSession(
                 application_id=application_id,
@@ -1588,7 +1586,7 @@ async def trigger_application_interview_generation(
         raise HTTPException(status_code=404, detail="Application not found")
     if not application.resume or not application.resume.file_data:
         raise HTTPException(status_code=422, detail="Upload a resume before preparing the interview.")
-    if application.resume.file_type != "pdf":
+    if not application.job.active_blueprint_id and application.resume.file_type != "pdf":
         raise HTTPException(
             status_code=422,
             detail="Interview preparation currently requires a PDF resume. Upload a PDF to this application.",
@@ -1605,7 +1603,7 @@ async def start_interview_session(
 ):
     stmt = (
         select(InterviewSession)
-        .where(InterviewSession.id == session_id)
+        .where(InterviewSession.id == session_id).with_for_update()
         .options(
             selectinload(InterviewSession.questions),
             selectinload(InterviewSession.application),
@@ -1705,71 +1703,6 @@ async def get_interview_session(
     return InterviewSessionResponse.model_validate(session).model_dump(mode="json")
 
 
-@app.post("/api/interview-sessions/{session_id}/transcript-turns", response_model=InterviewTranscriptTurnResponse)
-async def append_transcript_turn(
-    session_id: str,
-    payload: dict = Body(...),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(selectinload(InterviewSession.application), selectinload(InterviewSession.job))
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-    if not (
-        (current_user.role == "candidate" and session.application.candidate_id == current_user.id)
-        or (current_user.role == "recruiter" and session.job.recruiter_id == current_user.id)
-    ):
-        raise HTTPException(status_code=404, detail="Interview session not found")
-    text_value = str(payload.get("text", "")).strip()
-    if not text_value:
-        raise HTTPException(status_code=400, detail="Transcript text is required")
-    max_stmt = select(InterviewTranscriptTurn.sequence_number).where(
-        InterviewTranscriptTurn.session_id == session_id
-    ).order_by(InterviewTranscriptTurn.sequence_number.desc())
-    last_sequence = (await db.execute(max_stmt)).scalars().first()
-    expected_sequence = (last_sequence if last_sequence is not None else -1) + 1
-    requested_sequence = payload.get("sequence_number", expected_sequence)
-    if requested_sequence != expected_sequence:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Transcript sequence must be {expected_sequence}",
-        )
-    turn = InterviewTranscriptTurn(
-        session_id=session_id,
-        question_id=payload.get("question_id"),
-        turn_type=payload.get("turn_type", "candidate_answer"),
-        speaker=payload.get("speaker", "candidate"),
-        text=text_value,
-        spoken_text=payload.get("spoken_text"),
-        was_interrupted=bool(payload.get("was_interrupted", False)),
-        audio_ref=None,
-        stt_confidence=payload.get("stt_confidence"),
-        stt_final_ms=payload.get("stt_final_ms"),
-        llm_ttft_ms=payload.get("llm_ttft_ms"),
-        tts_first_audio_ms=payload.get("tts_first_audio_ms"),
-        total_response_ms=payload.get("total_response_ms"),
-        sequence_number=expected_sequence,
-    )
-    db.add(turn)
-    await record_audit(
-        db,
-        current_user,
-        "interview.answer_recorded",
-        application_id=session.application_id,
-        job_id=session.job_id,
-        session_id=session.id,
-        metadata={"question_id": payload.get("question_id")},
-    )
-    await db.commit()
-    await db.refresh(turn)
-    return turn
-
-
 @app.post("/api/interview-sessions/webrtc/probe")
 async def webrtc_probe_offer(
     payload: dict = Body(...),
@@ -1816,7 +1749,6 @@ async def webrtc_session_offer(
     is_authorized = (
         (current_user.role == "candidate" and (
             (session.application and session.application.candidate_id == current_user.id)
-            or (session.application and session.application.email and session.application.email.lower() == current_user.email.lower())
         ))
         or (current_user.role in ("recruiter", "admin") and (
             session.job and session.job.recruiter_id == current_user.id or current_user.role == "admin"
@@ -1916,6 +1848,7 @@ async def webrtc_session_patch(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await owned_interview_session(session_id, current_user, db)
     try:
         await interview_manager.handle_patch(session_id, payload)
         return {"status": "ok"}
@@ -1927,25 +1860,12 @@ async def webrtc_session_patch(
 @app.post("/api/interview-sessions/{session_id}/begin")
 async def begin_interview_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(selectinload(InterviewSession.application))
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session or not session.application:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-
-    owns_session = (
-        (session.application.candidate_id == current_user.id)
-        or (session.application.email and session.application.email.lower() == current_user.email.lower())
-        or current_user.role in ("recruiter", "admin")
-    )
-    if not owns_session:
-        raise HTTPException(status_code=403, detail="Not authorized for this session")
+    session = await owned_interview_session(session_id, current_user, db)
+    if session.status in {"completed", "cancelled", "abandoned"}:
+        raise HTTPException(status_code=409, detail="Interview session has ended")
 
     logger.info(f"=== [Begin Interview Request] Candidate explicitly started live interview for session {session_id} ===")
     if session.status != "paused":
@@ -1970,6 +1890,7 @@ async def repeat_interview_question(
     db: AsyncSession = Depends(get_db),
 ):
     """Repeat the current question without consuming a follow-up (Part G2)."""
+    await owned_interview_session(session_id, current_user, db)
     stmt = (
         select(InterviewSession)
         .where(InterviewSession.id == session_id)
@@ -1995,7 +1916,7 @@ async def repeat_interview_question(
 async def commit_interview_turn(
     session_id: str,
     payload: dict = Body(default={}),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
     """R3.5 simple mode: the candidate pressed "I'm done answering".
@@ -2003,23 +1924,10 @@ async def commit_interview_turn(
     Commits the accumulated live words as the answer and moves the scripted
     interviewer to the bridge + next question. Latency budget: <= 1 s.
     """
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(selectinload(InterviewSession.application))
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session or not session.application:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-    owns_session = (
-        (session.application.candidate_id == current_user.id)
-        or (session.application.email and session.application.email.lower() == current_user.email.lower())
-        or current_user.role in ("recruiter", "admin")
-    )
-    if not owns_session:
-        raise HTTPException(status_code=403, detail="Not authorized for this session")
+    session = await owned_interview_session(session_id, current_user, db)
+    if session.status in {"completed", "cancelled", "abandoned"}:
+        raise HTTPException(status_code=409, detail="Interview session has ended")
 
-    reason = (payload or {}).get("reason", "button")
     try:
         result = await interview_manager.commit_turn(session_id, reason=reason)
     except KeyError as exc:
@@ -2124,10 +2032,9 @@ async def update_interview_session_settings(
     db: AsyncSession = Depends(get_db),
 ):
     """Update speech_speed, captions_enabled, or recording_consent (Part F3, G1, G3)."""
-    stmt = select(InterviewSession).where(InterviewSession.id == session_id)
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = await owned_interview_session(session_id, current_user, db)
+    if session.status in {"completed", "cancelled", "abandoned"}:
+        raise HTTPException(status_code=409, detail="Interview session has ended")
 
     if payload.speech_speed is not None:
         session.speech_speed = float(payload.speech_speed)
@@ -2157,43 +2064,15 @@ async def update_interview_session_settings(
 async def create_integrity_event(
     session_id: str,
     payload: InterviewIntegrityEventCreate,
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
     """Record client-side proctoring / integrity signals scaled by job policy tier (Part F1, F2)."""
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(selectinload(InterviewSession.job))
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = await owned_interview_session(session_id, current_user, db)
+    if session.status in {"completed", "cancelled", "abandoned"}:
+        raise HTTPException(status_code=409, detail="Interview session has ended")
 
-    policy_tier = (session.job.integrity_policy_tier if session.job else None) or "Moderate"
-    tier_lower = policy_tier.lower()
-    ev_type = (payload.event_type or "unknown").strip().lower()
-
-    if ev_type in {"prompt_injection", "multiple_faces", "paste"}:
-        severity = "high" if tier_lower != "relaxed" else "medium"
-    elif ev_type in {"camera_blocked", "no_face", "fullscreen_exit"}:
-        severity = "high" if tier_lower == "strict" else ("medium" if tier_lower == "moderate" else "low")
-    else:
-        severity = "medium" if tier_lower == "strict" else "low"
-
-    event = InterviewIntegrityEvent(
-        session_id=session.id,
-        application_id=session.application_id,
-        event_type=ev_type,
-        severity=severity,
-        policy_tier=policy_tier,
-        details_json=payload.details_json or {},
-        created_at=datetime.utcnow(),
-    )
-    db.add(event)
-    await db.commit()
-    await db.refresh(event)
-    return event
+    raise HTTPException(status_code=409, detail="Integrity monitoring is disabled for this phase")
 
 
 @app.get("/api/interview-sessions/{session_id}/integrity-events", response_model=List[InterviewIntegrityEventResponse])
@@ -2202,6 +2081,7 @@ async def list_integrity_events(
     current_user: User = Depends(require_role("recruiter")),
     db: AsyncSession = Depends(get_db),
 ):
+    await owned_interview_session(session_id, current_user, db)
     stmt = (
         select(InterviewIntegrityEvent)
         .where(InterviewIntegrityEvent.session_id == session_id)
@@ -2217,6 +2097,7 @@ async def get_session_expectation_coverage_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Retrieve expectation coverage tracking progress for a session (recruiter only)."""
+    await owned_interview_session(session_id, current_user, db)
     return await get_session_expectation_coverage(db, session_id)
 
 
@@ -2224,14 +2105,11 @@ async def get_session_expectation_coverage_endpoint(
 async def submit_interview_feedback(
     session_id: str,
     payload: InterviewFeedbackCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
     """Submit post-interview 1-5 rating and optional comment (Part G5)."""
-    stmt = select(InterviewSession).where(InterviewSession.id == session_id)
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = await owned_interview_session(session_id, current_user, db)
 
     fb = InterviewFeedback(
         session_id=session.id,
@@ -2253,14 +2131,7 @@ async def get_interview_live_status(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(selectinload(InterviewSession.application), selectinload(InterviewSession.job))
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = await owned_interview_session(session_id, current_user, db)
 
     mgr_status = interview_manager.get_session_status(session_id)
     return {
@@ -2278,40 +2149,20 @@ async def end_interview_session(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(
-            selectinload(InterviewSession.application),
-            selectinload(InterviewSession.job),
-        )
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-
-    is_candidate = (
-        session.application
-        and (
-            session.application.candidate_id == current_user.id
-            or (session.application.email and session.application.email.lower() == current_user.email.lower())
-        )
-    )
-    is_recruiter = (
-        session.job
-        and session.job.recruiter_id == current_user.id
-    )
-    is_admin = current_user.role == "admin"
-
-    if not (is_candidate or is_recruiter or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to end this interview session.",
-        )
+    session = await owned_interview_session(session_id, current_user, db)
 
     from backend.app.services.interview_v2.router import ACTIVE_RUNNERS
 
-    actor_email = current_user.email if current_user else "candidate"
+    actor_email = current_user.email
+    active_runner = ACTIVE_RUNNERS.get(session_id)
+    if not active_runner and session.status != "completed":
+        if not await try_transaction_lock(db, "interview:" + session_id):
+            raise HTTPException(status_code=409, detail="End the interview from the active room")
+    if active_runner:
+        try:
+            await active_runner.flush_transcript()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Interview transcript could not be saved") from exc
     res = await finalize_interview_session(
         session_id,
         ended_by=actor_email,
@@ -2336,40 +2187,13 @@ async def end_interview_session(
 @app.post("/api/interview-sessions/{session_id}/ws-ticket")
 async def create_interview_ws_ticket(
     session_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
     """Generate a short-lived signed WebSocket ticket bound to the session and user identity."""
-    stmt = (
-        select(InterviewSession)
-        .where(InterviewSession.id == session_id)
-        .options(
-            selectinload(InterviewSession.application),
-            selectinload(InterviewSession.job),
-        )
-    )
-    session = (await db.execute(stmt)).scalars().first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Interview session not found")
-
-    is_candidate = (
-        session.application
-        and (
-            session.application.candidate_id == current_user.id
-            or (session.application.email and session.application.email.lower() == current_user.email.lower())
-        )
-    )
-    is_recruiter = (
-        session.job
-        and session.job.recruiter_id == current_user.id
-    )
-    is_admin = current_user.role == "admin"
-
-    if not (is_candidate or is_recruiter or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to access this interview session.",
-        )
+    session = await owned_interview_session(session_id, current_user, db)
+    if session.status in {"completed", "cancelled", "abandoned"}:
+        raise HTTPException(status_code=409, detail="Interview session has ended")
 
     ticket = create_access_token(
         {
@@ -2541,26 +2365,8 @@ async def get_audit_logs(
 
 
 @app.get("/api/auth/me", response_model=UserResponse)
-async def get_me(
-    current_user: Optional[User] = Depends(get_optional_current_user),
-    email: Optional[str] = None,
-    user_id: Optional[str] = None,
-    db: AsyncSession = Depends(get_db)
-):
-    if current_user:
-        return current_user
-    if user_id:
-        stmt = select(User).where(User.id == user_id)
-    elif email:
-        stmt = select(User).where(User.email.ilike(email.strip()))
-    else:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-    result = await db.execute(stmt)
-    user = result.scalars().first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    return user
+async def get_me(current_user: User = Depends(get_current_user)):
+    return current_user
 
 
 # ---------------------------------------------------------
@@ -2569,37 +2375,9 @@ async def get_me(
 
 @app.get("/api/candidate/applications", response_model=List[CandidateApplicationPublicResponse])
 async def list_candidate_applications(
-    user_id: Optional[str] = None,
-    email: Optional[str] = None,
-    current_user: Optional[User] = Depends(get_optional_current_user),
-    db: AsyncSession = Depends(get_db)
+    current_user: User = Depends(require_role("candidate")),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Retrieve applications for the candidate.
-    NEVER automatically applies candidate to any job. Returns empty list if no applications submitted.
-    """
-    target_user = current_user if (current_user and current_user.role == "candidate") else None
-    if target_user is None and (user_id or email):
-        user_stmt = select(User)
-        if user_id:
-            user_stmt = user_stmt.where(User.id == user_id)
-        elif email:
-            user_stmt = user_stmt.where(User.email.ilike(email))
-        candidate_lookup = (await db.execute(user_stmt)).scalars().first()
-        if candidate_lookup and candidate_lookup.role == "candidate":
-            target_user = candidate_lookup
-
-    if target_user is None:
-        if current_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required. Missing Bearer token.",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Candidate privileges required.",
-        )
-
     stmt = (
         select(JobApplication)
         .options(
@@ -2615,105 +2393,46 @@ async def list_candidate_applications(
         .order_by(JobApplication.applied_at.desc())
     )
 
-    cand_conditions = [JobApplication.candidate_id == target_user.id]
-    if target_user.email:
-        cand_conditions.append(JobApplication.email.ilike(target_user.email))
-    stmt = stmt.where(or_(*cand_conditions))
+    stmt = stmt.where(JobApplication.candidate_id == current_user.id)
 
     result = await db.execute(stmt)
     applications = result.scalars().all()
+    ids = [app.id for app in applications]
+    if not ids:
+        return []
+    runs = (await db.execute(select(
+        InterviewGenerationRun.application_id, InterviewGenerationRun.status
+    ).where(InterviewGenerationRun.application_id.in_(ids)).order_by(
+        InterviewGenerationRun.created_at, InterviewGenerationRun.id
+    ))).all()
+    generation_status = dict(runs)
+    sessions = (await db.execute(select(
+        InterviewSession.application_id, InterviewSession.id, InterviewSession.status,
+        select(InterviewQuestion.id).where(InterviewQuestion.session_id == InterviewSession.id).exists().label("prepared")
+    ).where(InterviewSession.application_id.in_(ids), InterviewSession.is_practice.is_(False))
+     .order_by(InterviewSession.created_at, InterviewSession.id))).all()
+    latest = {row.application_id: row for row in sessions}
+    session_ids = [row.id for row in latest.values()]
+    feedback = set((await db.scalars(select(InterviewFeedback.session_id)
+                   .where(InterviewFeedback.session_id.in_(session_ids)))).all())
+    summaries = dict((await db.execute(select(
+        InterviewEvaluation.session_id, InterviewEvaluation.candidate_summary
+    ).where(InterviewEvaluation.session_id.in_(session_ids)))).all())
     payload = []
     for app in applications:
-        run = (
-            await db.execute(
-                select(InterviewGenerationRun)
-                .where(InterviewGenerationRun.application_id == app.id)
-                .order_by(InterviewGenerationRun.created_at.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-        session = (
-            await db.execute(
-                select(InterviewSession)
-                .where(InterviewSession.application_id == app.id, InterviewSession.is_practice == False)
-                .order_by(InterviewSession.created_at.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-
+        session = latest.get(app.id)
+        gen_status = generation_status.get(app.id)
         is_completed = bool(
-            app.status in ["interview_completed", "completed", "under_review", "interviewed", "hired"]
+            app.status in ["interview_completed", "completed", "under_review", "interviewed", "hired", "advanced", "rejected"]
             or (session and session.status == "completed")
         )
 
-        # Auto-heal if application was submitted and generation failed due to transient 503
-        gen_status = run.status if run else None
-        if not is_completed and app.status == "submitted" and gen_status == "failed" and app.resume:
-            asyncio.create_task(_run_candidate_personalization(app.id))
-            gen_status = "running"
-
-        # Self-heal succeeded-but-session-less rows (R3.5b): materialization creates the
-        # session + question plan in ONE commit, so a missing session here means the
-        # background task never ran to completion on some path (legacy rows, older
-        # crashes). The plan is zero-LLM DB writes — build it inline so interview_ready
-        # is true on this very fetch instead of waiting for a visit to some other page
-        # that lazily creates the session via GET /interview-session.
-        if (
-            not is_completed
-            and run
-            and run.status == "succeeded"
-            and session is None
-            and app.job
-            and app.job.active_blueprint_id
-        ):
-            try:
-                from backend.app.services.interview_v2.plan_writer import ensure_session_script_plan
-
-                session = InterviewSession(
-                    application_id=app.id,
-                    job_id=app.job_id,
-                    status="scheduled",
-                    duration_planned_mins=app.job.interview_duration_mins or 20,
-                    gemini_model_used=os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite"),
-                )
-                db.add(session)
-                await db.flush()
-                await ensure_session_script_plan(db, session)
-                await db.commit()
-                logger.info("Self-healed session plan inline for application %s (generation already succeeded)", app.id)
-            except Exception:
-                logger.exception("Inline plan materialization failed for application %s", app.id)
-                session = None
-
-        is_ready = bool(
-            run
-            and run.status == "succeeded"
-            and session
-            and session.status in ["scheduled", "preflight", "in_progress", "paused"]
-            and not is_completed
-        )
-
-        candidate_summary = None
-        feedback_submitted = False
-        if session:
-            ev = (
-                await db.execute(
-                    select(InterviewEvaluation.candidate_summary)
-                    .where(InterviewEvaluation.session_id == session.id)
-                    .order_by(InterviewEvaluation.created_at.desc())
-                    .limit(1)
-                )
-            ).scalars().first()
-            candidate_summary = ev
-            fb = (
-                await db.execute(
-                    select(InterviewFeedback.id)
-                    .where(InterviewFeedback.session_id == session.id)
-                    .limit(1)
-                )
-            ).scalars().first()
-            feedback_submitted = fb is not None
-
+        is_ready = bool(not is_completed and (
+            session and (session.status in {"in_progress", "paused"} or
+                         (session.status in {"scheduled", "preflight"} and session.prepared and gen_status != "running"))
+        ))
+        candidate_summary = summaries.get(session.id) if session else None
+        feedback_submitted = bool(session and session.id in feedback)
         payload.append({
             "id": app.id,
             "job_id": app.job_id,
@@ -2734,7 +2453,7 @@ async def list_candidate_applications(
 @app.delete("/api/candidate/applications/{application_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def withdraw_candidate_application(
     application_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -2742,18 +2461,12 @@ async def withdraw_candidate_application(
     Removes transcript turns, questions, sessions, evaluations, integrity events, feedback,
     generation runs, resumes, discrepancy flags, identity verifications, audit logs, and application records.
     """
-    conditions = [JobApplication.candidate_id == current_user.id]
-    if current_user.email:
-        conditions.append(JobApplication.email.ilike(current_user.email))
-    if application_id and application_id not in ("all", "undefined", "null"):
-        conditions.append(JobApplication.id == application_id)
-
-    app_stmt = select(JobApplication).where(or_(*conditions))
-    res = await db.execute(app_stmt)
-    candidate_apps = res.scalars().all()
-    target_app_ids = [app.id for app in candidate_apps]
-    if application_id and application_id not in ("all", "undefined", "null") and application_id not in target_app_ids:
-        target_app_ids.append(application_id)
+    owned_id = await db.scalar(select(JobApplication.id).where(
+        JobApplication.id == application_id, JobApplication.candidate_id == current_user.id
+    ).with_for_update())
+    if owned_id is None:
+        raise HTTPException(status_code=404, detail="Application not found")
+    target_app_ids = [owned_id]
 
     session_ids = []
     if target_app_ids:
@@ -2826,29 +2539,14 @@ async def withdraw_candidate_application(
             delete(CandidateIdVerification).where(CandidateIdVerification.application_id.in_(target_app_ids))
         )
 
-    audit_conditions = [AuditEvent.actor_id == current_user.id]
-    if target_app_ids:
-        audit_conditions.append(AuditEvent.application_id.in_(target_app_ids))
-    if session_ids:
-        audit_conditions.append(AuditEvent.session_id.in_(session_ids))
-    await db.execute(
-        delete(AuditEvent).where(or_(*audit_conditions))
-    )
-
-    legacy_conditions = [CandidateApplication.user_id == current_user.id]
-    if target_app_ids:
-        legacy_conditions.append(CandidateApplication.id.in_(target_app_ids))
-    await db.execute(
-        delete(CandidateApplication).where(or_(*legacy_conditions))
-    )
-
+    await db.execute(delete(AuditEvent).where(AuditEvent.application_id == owned_id))
     if target_app_ids:
         await db.execute(
             delete(JobApplication).where(JobApplication.id.in_(target_app_ids))
         )
 
     await db.commit()
-    logger.info(f"Successfully wiped all data for candidate {current_user.id} ({current_user.email})")
+    logger.info(f"Withdrew application {application_id}")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -2884,7 +2582,7 @@ async def apply_to_job(
     # Check existing application
     app_stmt = select(JobApplication).where(
         JobApplication.job_id == job_id,
-        (JobApplication.candidate_id == candidate_id) | (JobApplication.email.ilike(candidate_email))
+        JobApplication.candidate_id == candidate_id
     )
     existing_res = await db.execute(app_stmt)
     existing = existing_res.scalars().first()
@@ -3010,8 +2708,8 @@ async def upload_application_resume(
         )
 
     # 2. Read and enforce 10MB limit
-    content = await file.read()
     max_bytes = 10 * 1024 * 1024
+    content = await file.read(max_bytes + 1)
     if len(content) > max_bytes:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -3023,7 +2721,7 @@ async def upload_application_resume(
 
     # 4. Execute Real Parsing Pipeline in-memory (PDF / DOCX / TXT + Apple Vision OCR fallback)
     try:
-        extracted_text, file_type, ocr_used = extract_text_from_file(content, filename=filename)
+        extracted_text, file_type, ocr_used = await asyncio.to_thread(extract_text_from_file, content, filename=filename)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Text extraction failed: {str(e)}")
 
@@ -3257,75 +2955,19 @@ async def update_parsed_resume(
     return _candidate_application_payload(updated) if current_user.role == "candidate" else updated
 
 
-@app.post("/api/applications/{application_id}/verification", response_model=None)
-async def save_id_verification(
-    application_id: str,
-    payload: dict = Body(...),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    app = await get_application_with_relations(application_id, db)
-    if not app:
-        raise HTTPException(status_code=404, detail="Application not found")
-    if current_user.role == "candidate" and app.candidate_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Application not found")
-    if current_user.role == "recruiter" and (not app.job or app.job.recruiter_id != current_user.id):
-        raise HTTPException(status_code=404, detail="Application not found")
-
-    live_photo_data = payload.get("live_photo")
-    gov_id_data = payload.get("government_id")
-
-    if not live_photo_data:
-        raise HTTPException(status_code=400, detail="Live webcam photo snapshot is required")
-
-    # Store photo as data URL directly in PostgreSQL
-    live_photo_val = live_photo_data if live_photo_data.startswith("data:") else f"data:image/jpeg;base64,{live_photo_data}"
-
-    # Optional government ID
-    gov_id_val = None
-    if gov_id_data and len(gov_id_data) > 10:
-        gov_id_val = gov_id_data if gov_id_data.startswith("data:") else f"data:image/jpeg;base64,{gov_id_data}"
-
-    # Upsert verification record directly in PostgreSQL
-    stmt = select(CandidateIdVerification).where(CandidateIdVerification.application_id == application_id)
-    res = await db.execute(stmt)
-    existing_verif = res.scalars().first()
-
-    if existing_verif:
-        existing_verif.live_photo_path = live_photo_val
-        existing_verif.government_id_path = gov_id_val or existing_verif.government_id_path
-        existing_verif.captured_at = datetime.utcnow()
-        existing_verif.verification_status = "pending"
-    else:
-        new_verif = CandidateIdVerification(
-            application_id=application_id,
-            live_photo_path=live_photo_val,
-            government_id_path=gov_id_val,
-            captured_at=datetime.utcnow(),
-            verification_status="pending"
-        )
-        db.add(new_verif)
-
-    await db.commit()
-    updated = await get_application_with_relations(application_id, db)
-    return _candidate_application_payload(updated) if current_user.role == "candidate" else updated
-
-
 @app.patch("/api/applications/{application_id}/submit", response_model=None)
 async def finalize_application_submission(
     application_id: str,
     payload: Optional[JobApplicationUpdate] = None,
     background_tasks: BackgroundTasks = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db)
 ):
     app = await get_application_with_relations(application_id, db)
-    if not app:
+    if not app or app.candidate_id != current_user.id:
         raise HTTPException(status_code=404, detail="Application not found")
-    if current_user.role == "candidate" and app.candidate_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Application not found")
-    if current_user.role == "recruiter" and (not app.job or app.job.recruiter_id != current_user.id):
-        raise HTTPException(status_code=404, detail="Application not found")
+    if any(session.started_at for session in app.interview_sessions):
+        raise HTTPException(status_code=409, detail="An interview has already started for this application")
 
     if app.job:
         await _enrich_jobs_with_blueprint_status([app.job], db)
@@ -3506,6 +3148,7 @@ async def update_application_status(
         "interviewed",
         "rejected",
         "hired",
+        "advanced",
     ]
     if not new_status or new_status not in allowed_statuses:
         raise HTTPException(status_code=400, detail=f"Invalid status '{new_status}'. Must be one of {allowed_statuses}")
@@ -3566,9 +3209,6 @@ async def get_application_scorecard(
     evaluation = None
     if session.evaluations:
         evaluation = sorted(session.evaluations, key=lambda e: e.created_at or datetime.min, reverse=True)[0]
-    elif session.status == "completed" and session.transcript_turns:
-        # Auto-evaluate completed session if not yet evaluated
-        evaluation = await evaluate_interview_session(session.id, db)
 
     active_questions = sorted(
         [q for q in (session.questions or []) if q.superseded_at is None],
@@ -3630,6 +3270,10 @@ async def trigger_application_evaluation(
     if not session:
         raise HTTPException(status_code=404, detail="No interview session found for this application")
 
+    if not evaluation_enabled():
+        raise HTTPException(status_code=409, detail="Evaluation is disabled for this phase")
+    if session.status != "completed":
+        raise HTTPException(status_code=409, detail="Interview is incomplete")
     evaluation = await evaluate_interview_session(session.id, db)
     return evaluation
 
@@ -3685,7 +3329,7 @@ async def record_recruiter_decision(
     app.decided_at = datetime.utcnow()
 
     if decision_clean == "advance":
-        app.status = "hired"
+        app.status = "advanced"
     elif decision_clean == "reject":
         app.status = "rejected"
     else:
@@ -3764,12 +3408,15 @@ async def update_interview_question(
     if not app or not app.job or app.job.recruiter_id != current_user.id:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    q = (
-        await db.execute(select(InterviewQuestion).where(InterviewQuestion.id == question_id))
-    ).scalars().first()
-    if not q:
+    session = (await db.execute(select(InterviewSession).join(InterviewQuestion).where(
+        InterviewSession.application_id == application_id,
+        InterviewQuestion.id == question_id, InterviewQuestion.superseded_at.is_(None),
+    ).with_for_update())).scalars().first()
+    if not session:
         raise HTTPException(status_code=404, detail="Question not found")
-
+    if session.status not in {"scheduled", "preflight"} or session.started_at:
+        raise HTTPException(status_code=409, detail="Only an unstarted interview can be edited")
+    q = await db.get(InterviewQuestion, question_id)
     if payload.question_text is not None and payload.question_text.strip():
         q.question_text = payload.question_text.strip()
     if payload.expected_key_points is not None:
@@ -3782,6 +3429,17 @@ async def update_interview_question(
         q.follow_up_depth_allowed = max(0, min(3, int(payload.follow_up_depth_allowed)))
     if payload.approved_by_recruiter is not None:
         q.approved_by_recruiter = bool(payload.approved_by_recruiter)
+
+    state = dict(session.runtime_state or {})
+    if state.get("script_plan"):
+        plan = dict(state["script_plan"])
+        slots = [dict(slot) for slot in plan["slots"]]
+        slot = next((item for item in slots if item["id"] == question_id), None)
+        if slot is None:
+            raise HTTPException(status_code=409, detail="Question is absent from the active plan")
+        slot.update(question_text=q.question_text, expected_key_points=q.expected_key_points,
+                    follow_up_depth_allowed=q.follow_up_depth_allowed, priority_tier=q.priority_tier, is_required=q.priority_tier == "P0")
+        session.runtime_state = {**state, "script_plan": {**plan, "slots": slots}}
 
     await db.commit()
     await db.refresh(q)
@@ -3851,8 +3509,8 @@ async def regenerate_interview_plan(
 
 
 # Mount Voice Gateway Router (Deepgram Flux STT, Aura-2 TTS & Dev Cockpit)
-from backend.app.services.voice.gateway import router as voice_gateway_router
-app.include_router(voice_gateway_router)
+
+# The retired developer voice gateway is not part of the candidate API.
 
 # Mount Interview v2 Conductor & Fast Reply Router (/dev/interview & /ws/interview/{session_id})
 from backend.app.services.interview_v2.router import router as interview_v2_router

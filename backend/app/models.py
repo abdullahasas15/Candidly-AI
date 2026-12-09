@@ -5,6 +5,17 @@ from sqlalchemy import Column, String, Integer, Float, Boolean, Text, DateTime, 
 from sqlalchemy.orm import relationship
 from backend.app.database import Base
 
+class DemoRequest(Base):
+    __tablename__ = "demo_requests"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name = Column(String(150), nullable=False)
+    work_email = Column(String(150), nullable=False)
+    company = Column(String(150), nullable=False)
+    monthly_volume = Column(String(32), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class RoleTemplate(Base):
     __tablename__ = "role_templates"
 

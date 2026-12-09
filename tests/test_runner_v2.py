@@ -188,3 +188,49 @@ def test_client_presence_timer_names_and_grace():
 def test_bridge_phrases_have_no_duplicates_and_are_short():
     assert len(BRIDGE_PHRASES) == len(set(BRIDGE_PHRASES))
     assert all(len(p.split()) <= 3 for p in BRIDGE_PHRASES)
+
+@pytest.mark.asyncio
+async def test_new_short_reply_survives_previous_commit_window():
+    r = _runner()
+    r.stt_drop_until_ms = r.now_ms() + 2500
+    await r.on_flux_event(EagerEndOfTurn(text="Old answer.", turn_index=1))
+    assert r.last_partial_transcript == ""
+    await r.on_flux_event(StartOfTurn(turn_index=2))
+    await r.on_flux_event(Update(text="Old answer.", turn_index=1))
+    assert r.last_partial_transcript == ""
+    await r.on_flux_event(EndOfTurn(text="Yes.", confidence=.99, turn_index=2))
+    assert type(r.queue.get_nowait()).__name__ == "TurnStart"
+    assert r.queue.get_nowait().text == "Yes."
+
+
+@pytest.mark.asyncio
+async def test_zero_audio_surfaces_speech_error():
+    from unittest.mock import AsyncMock
+    from backend.app.services.interview_v2.conductor import Speak
+
+    r = _runner()
+    r.websocket = AsyncMock()
+    async def empty_speech(text):
+        yield b""
+    r.aura_client.speak = empty_speech
+    await r._stream_aura_speech(Speak(text="Tell me more.", speech_id="speech_1"))
+    frames = [call.args[0]["type"] for call in r.websocket.send_json.await_args_list]
+    assert frames == ["TTSError"]
+    assert r.queue.get_nowait().speech_id == "speech_1"
+
+
+@pytest.mark.asyncio
+async def test_database_wait_does_not_block_next_event_and_writes_stay_ordered():
+    r = _runner()
+    release = asyncio.Event()
+    writes = []
+    async def write(turn, turn_id, seq, covered):
+        await release.wait()
+        writes.append((turn_id, turn["answer"], seq))
+    r._write_candidate_turn = write
+    await asyncio.wait_for(r._handle_persist({"turn_index": 1, "answer": "First."}), 1)
+    await asyncio.wait_for(r._handle_persist({"turn_index": 1, "answer": "First. More."}), 1)
+    assert writes == []
+    release.set()
+    await r.flush_transcript()
+    assert writes == [("turn_1", "First.", 1), ("turn_1", "First. More.", 2)]

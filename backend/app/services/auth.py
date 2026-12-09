@@ -2,6 +2,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 import bcrypt
+from dotenv import load_dotenv
 import jwt
 from fastapi import Depends, HTTPException, status, Header
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +12,10 @@ from backend.app.database import get_db
 from backend.app.models import User
 
 # Configuration
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "candidly_ai_enterprise_super_secret_jwt_key_2026")
+load_dotenv()
+JWT_SECRET_KEY = os.environ["JWT_SECRET_KEY"]
+if len(JWT_SECRET_KEY.encode()) < 32:
+    raise RuntimeError("JWT_SECRET_KEY requires at least 32 bytes")
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 24 * 7  # 7-day token for seamless user experience
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
@@ -25,15 +29,13 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a plaintext password against a bcrypt hash, with legacy fallback."""
+    """Verify credentials against a stored bcrypt hash."""
     if not hashed_password or not plain_password:
         return False
     try:
-        # Check standard bcrypt
         return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
-    except Exception:
-        # Fallback for plain comparison if any legacy dev passwords exist
-        return plain_password == hashed_password
+    except (ValueError, TypeError):
+        return False
 
 
 def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
@@ -55,7 +57,7 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
 def decode_access_token(token: str) -> Dict[str, Any]:
     """Decode and validate a JWT access token."""
     try:
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"require": ["exp", "iat", "sub"]})
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(
@@ -71,15 +73,12 @@ def decode_access_token(token: str) -> Dict[str, Any]:
 
 async def get_current_user(
     authorization: Optional[str] = Header(None, alias="Authorization"),
-    token: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ) -> User:
     """FastAPI dependency to extract and verify current authenticated User."""
     extracted_token = None
     if authorization and authorization.startswith("Bearer "):
         extracted_token = authorization.split(" ")[1]
-    elif token:
-        extracted_token = token
 
     if not extracted_token:
         raise HTTPException(
@@ -114,14 +113,12 @@ async def get_current_user(
 
 async def get_optional_current_user(
     authorization: Optional[str] = Header(None, alias="Authorization"),
-    token: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ) -> Optional[User]:
     """FastAPI dependency returning the current User or None if unauthenticated."""
-    try:
-        return await get_current_user(authorization=authorization, token=token, db=db)
-    except HTTPException:
+    if authorization is None:
         return None
+    return await get_current_user(authorization=authorization, db=db)
 
 
 def require_role(required_role: str):

@@ -9,8 +9,8 @@ import PersonaTabs from './components/PersonaTabs';
 import Footer from './components/Footer';
 import DemoModal from './components/DemoModal';
 import AuthModal from './components/auth/AuthModal';
-import RecruiterDashboard from './components/recruiter/RecruiterDashboard';
-import CandidateDashboard from './components/candidate/CandidateDashboard';
+const RecruiterDashboard = React.lazy(() => import('./components/recruiter/RecruiterDashboard'));
+const CandidateDashboard = React.lazy(() => import('./components/candidate/CandidateDashboard'));
 
 const InterviewPreviewGallery = React.lazy(() => import('./components/candidate/interview/InterviewPreviewGallery'));
 
@@ -129,6 +129,26 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  useEffect(() => {
+    if (!authUser) return;
+    const token = authUser.access_token || localStorage.getItem('candidly-auth-token');
+    const controller = new AbortController();
+    const expireSession = () => {
+      handleSignOut();
+      setAuthModal({ isOpen: true, mode: 'signin', role: authUser.role });
+    };
+    if (!token) {
+      expireSession();
+      return;
+    }
+    fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal })
+      .then((response) => {
+        if (!controller.signal.aborted && response.status === 401) expireSession();
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [authUser]);
+
   const handleOpenDashboard = () => {
     if (!authUser) {
       handleOpenAuth('signin', 'recruiter');
@@ -164,24 +184,28 @@ export default function App() {
   };
 
   // View Routing: Recruiter Dashboard
-  if (viewMode === 'recruiter') {
+  if (viewMode === 'recruiter' && authUser?.role === 'recruiter') {
     return (
-      <RecruiterDashboard
-        authUser={authUser}
-        onBackToLanding={handleBackToLanding}
-        onSignOut={handleSignOut}
-      />
+      <React.Suspense fallback={<main role="status">Loading dashboard…</main>}>
+        <RecruiterDashboard
+          authUser={authUser}
+          onBackToLanding={handleBackToLanding}
+          onSignOut={handleSignOut}
+        />
+      </React.Suspense>
     );
   }
 
   // View Routing: Candidate Dashboard
-  if (viewMode === 'candidate') {
+  if (viewMode === 'candidate' && authUser?.role === 'candidate') {
     return (
-      <CandidateDashboard
-        authUser={authUser}
-        onBackToLanding={handleBackToLanding}
-        onSignOut={handleSignOut}
-      />
+      <React.Suspense fallback={<main role="status">Loading dashboard…</main>}>
+        <CandidateDashboard
+          authUser={authUser}
+          onBackToLanding={handleBackToLanding}
+          onSignOut={handleSignOut}
+        />
+      </React.Suspense>
     );
   }
 

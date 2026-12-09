@@ -13,7 +13,7 @@ from backend.app.database import Base, DATABASE_URL
 from backend.app import models  # noqa: F401
 
 config = context.config
-config.set_main_option("sqlalchemy.url", os.getenv("DATABASE_URL", DATABASE_URL))
+config.set_main_option("sqlalchemy.url", os.getenv("DATABASE_URL", DATABASE_URL).replace("%", "%%"))
 if config.config_file_name:
     try:
         fileConfig(config.config_file_name)
