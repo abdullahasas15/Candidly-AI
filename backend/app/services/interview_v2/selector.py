@@ -288,6 +288,7 @@ async def select_next_interview_action(
                 "system_prompt": system_prompt,
                 "user_prompt": user_prompt,
                 "max_output_tokens": 300,
+                "request_timeout": 3.5,  # leave time to apply the decision before the live deadline
                 "temperature": 0.1,
                 "on_ack_ready": on_stream_ack,
                 "model_id": metrics["model_name"],

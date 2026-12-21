@@ -464,7 +464,7 @@ def build_plan_skeleton(context: HydratedInterviewContext) -> ScriptPlan:
 
         anchor_slot_id = str(uuid.uuid4())
         turn_budget = skill_turn_budgets.get(s_name, max(2, context.max_followup_depth))
-        followup_depth = max(1, min(5, turn_budget - 1))
+        followup_depth = max(1, min(context.max_followup_depth, turn_budget - 1))
         rubric_levels = {
             "L1": skill.get("rubric_l1") or "",
             "L2": skill.get("rubric_l2") or "",

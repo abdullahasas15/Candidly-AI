@@ -508,6 +508,19 @@ QUESTION_STARTER_WORDS: Set[str] = {
 }
 
 
+def _project_matches_answer(dossier: Dict[str, Any], answer: str, question: str) -> bool:
+    """Match résumé names even when the recognizer splits a compound word."""
+    def compact(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", text.casefold())
+
+    spoken, planned = compact(answer), compact(question)
+    for entry in dossier.get("notable_projects") or []:
+        name = compact(str(entry).split(" (", 1)[0].split(":", 1)[0])
+        if len(name) >= 4 and name in spoken and name in planned:
+            return True
+    return False
+
+
 def looks_like_candidate_question(text: str) -> bool:
     """Heuristic: does the committed answer read as a question to the interviewer?
     Used to decide whether a streaming ack must wait for the final decision (a
@@ -1066,7 +1079,15 @@ class SessionRunner:
                 prev_phase = self.state.phase
 
                 # Pure reducer step
+                pending_token = self.state.decision_token
                 self.state, effects = step(self.state, event)
+                if isinstance(event, Tick) and pending_token and not self.state.decision_token:
+                    # A deadline advanced the room. Cancel the old model stream
+                    # and its shielded speculation before the next candidate turn.
+                    if self.decision_task and not self.decision_task.done():
+                        self.decision_task.cancel()
+                    if self.spec_token:
+                        await self._handle_cancel_speculative_reply(self.spec_token)
 
                 # Sequential effect execution: defer EmitUI(status="completed") until DB finalization succeeds
                 completed_effect: Optional[EmitUI] = None
@@ -1955,11 +1976,25 @@ class SessionRunner:
                                 on_stream_ack(payload)
 
                         # Only the validated utterance may reach the caption renderer.
-                        selector_out, sel_metrics = await select_next_interview_action(
-                            selector_input,
-                            llm_fn=self.llm_fn,
-                            on_stream_ack=_ack_sink,
+                        # A generated walkthrough about the project just named
+                        # is already a relevant follow-up. Also skip inference
+                        # when there is no remaining probe budget.
+                        direct_walkthrough = (
+                            current_slot and current_slot.kind == "background"
+                            and next_slot and next_slot.kind == "resume_probe"
+                            and _project_matches_answer(selector_input.candidate_dossier,
+                                                        effect.answer_text, next_slot.question_text)
                         )
+                        if (current_slot and next_slot and not answer_is_question and not no_knowledge
+                                and (direct_walkthrough or selector_input.followups_remaining == 0)):
+                            selector_out = SelectorOutput(decision="ADVANCE", planned_question_id=next_slot.id)
+                            sel_metrics = {"provider": "plan", "fallback_used": False}
+                        else:
+                            selector_out, sel_metrics = await select_next_interview_action(
+                                selector_input,
+                                llm_fn=self.llm_fn,
+                                on_stream_ack=_ack_sink,
+                            )
                         metrics.update(sel_metrics)
                         # Carry the estimated rubric level across turns so the
                         # escalation ladder continues (L2 shown → probe L3/L4).
@@ -2317,7 +2352,8 @@ class SessionRunner:
         anchor_alt_text = sq.get("anchor_alt").question_text if sq.get("anchor_alt") else ""
         curr_plan_q = _get_current_question(self.state) if hasattr(self.state, "current_question_index") else None
         expectations = list(curr_plan_q.expected_key_points) if curr_plan_q else []
-        followups_used = self.state.followups_used_per_skill.get(curr_skill, 0)
+        followups_used = (self.state.intro_followups_used if self.state.phase == ConductorPhase.INTRO
+                          else self.state.followups_used_per_skill.get(curr_skill, 0))
         time_left_ms = get_skill_time_left_ms(self.state, curr_skill, self.now_ms())
 
         req = RequestDecision(

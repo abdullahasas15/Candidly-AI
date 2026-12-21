@@ -72,7 +72,9 @@ async def write_interview_script_plan(
 
     # 1. Render system and user prompts
     prompt_vars = context.to_generation_prompt_vars()
-    outline = skeleton.model_dump()
+    # Playback order excludes alternatives. The writer needs ALL slots,
+    # including those that are only spoken on a no-experience response.
+    outline = skeleton.model_dump(exclude={"question_order"})
     for slot in outline["slots"]:
         if slot["stage"] in {"technical", "background"}:
             for field in ("question_text", "anchor_alt_question", "followup_probes", "structured_probes", "escalation_question"):
@@ -199,6 +201,10 @@ def _build_candidate_plan_from_raw(
         value = item.get("text") or item.get("question_text")
         new_text = value.strip() if isinstance(value, str) else ""
 
+        if skel_slot.stage in {"background", "technical"} and new_text.count("?") > 1:
+            # Keep the first generated question. Subsequent probes must
+            # depend on the answer, not be bundled into the opening prompt.
+            new_text = new_text.partition("?")[0].strip() + "?"
         if not new_text or len(new_text.split()) < 3:
             errors.append(f"Missing generated wording for {s_id}")
             continue

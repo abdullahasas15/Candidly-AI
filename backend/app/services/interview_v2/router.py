@@ -15,6 +15,7 @@ from sqlalchemy import update
 from backend.app.database import AsyncSessionLocal, resource_lease
 from backend.app.models import InterviewSession
 from backend.app.services.auth import decode_access_token
+from backend.app.services.llm_router import warm_bedrock_transport
 from backend.app.services.interview_v2.conductor import ConductorPhase
 from backend.app.services.ws_ticket_store import consume_ws_ticket
 from backend.app.services.interview_v2.runner import (
@@ -140,6 +141,7 @@ async def ws_interview_endpoint(
     aura_client: Optional[AuraTTSClient] = None
     runner: Optional[SessionRunner] = None
     flux_task: Optional[asyncio.Task[None]] = None
+    warm_task: Optional[asyncio.Task[None]] = None
     session: Optional[InterviewSession] = None
 
     resources = AsyncExitStack()
@@ -249,18 +251,22 @@ async def ws_interview_endpoint(
         try:
             await flux_client.start()
             # Flux connects in its background task while Aura prepares the greeting.
-            # Finish inside the browser's 15-second startup watchdog.
-            async with asyncio.timeout(12):
+            # Allow a second eight-second handshake plus Flux backoff.
+            async with asyncio.timeout(18):
                 await aura_client.connect()
-                await flux_client.wait_until_ready(timeout=10.0)
+                await flux_client.wait_until_ready(timeout=17.0)
         except Exception as e:
             logger.error("Voice initialization failed for session %s: %s", session_id, e)
+            transient = isinstance(e, (TimeoutError, ConnectionError))
             await websocket.send_json({
                 "type": "SessionError",
                 "error": "STTInitializationFailed",
-                "detail": "Voice connection failed. Retry the connection to begin.",
+                "retryable": transient,
+                "detail": ("Reconnecting to the voice service." if transient
+                           else "Voice connection failed. Retry the connection to begin."),
             })
-            await websocket.close(code=4003)
+            # Use the browser's bounded reconnect flow for a network timeout.
+            await websocket.close(code=1012 if transient else 4003)
             return
 
         runner = SessionRunner(
@@ -327,6 +333,7 @@ async def ws_interview_endpoint(
             "session_id": session_id,
         })
 
+        warm_task = asyncio.create_task(warm_bedrock_transport())
         flux_task = asyncio.create_task(_forward_flux_loop())
         # Client presence gate: silence-ladder / commit-grace timers hold while
         # no client is connected so a disconnect never consumes a question.
@@ -393,6 +400,10 @@ async def ws_interview_endpoint(
             pass
     finally:
         try:
+            if warm_task:
+                warm_task.cancel()
+                await asyncio.gather(warm_task, return_exceptions=True)
+
             # 1. Wait for in-flight finalization before stopping runner
             if runner:
                 try:

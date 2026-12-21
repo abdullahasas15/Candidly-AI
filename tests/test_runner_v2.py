@@ -260,3 +260,39 @@ async def test_aura_handshake_retries_before_first_audio(monkeypatch):
     monkeypatch.setattr(client, "_ensure_connected", connect)
     assert await client.connect() is socket
     assert connect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_exhausted_probe_budget_uses_next_candidate_slot_without_model(monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend.app.services.interview_v2.conductor import RequestDecision
+    from backend.app.services.interview_v2.context_hydrator import HydratedInterviewContext
+    from backend.app.services.interview_v2.plan_schema import build_plan_skeleton
+
+    runner = _runner()
+    runner.script_plan = build_plan_skeleton(HydratedInterviewContext(
+        application_id="a", job_id="j", candidate_full_name="Jane Doe", candidate_first_name="Jane",
+        job_title="SDE", interview_duration_mins=20, max_followup_depth=1,
+        skills=[{"id": "s1", "name": "Python", "weight_percentage": 100}],
+    ))
+    anchor = next(s for s in runner.script_plan.slots if s.kind == "anchor")
+    qa = next(s for s in runner.script_plan.slots if s.kind == "candidate_qa")
+    runner.state.decision_token = "current"
+    selector = AsyncMock()
+    monkeypatch.setattr(runner_mod, "select_next_interview_action", selector)
+    await runner._call_decision_llm(RequestDecision(
+        token="current", skill="Python", question_text="Why did you choose a lock?",
+        parent_slot_id=anchor.id, followups_used=1,
+        answer_text="Only one worker can safely change this data at a time.", time_left_ms=180000,
+    ))
+    selector.assert_not_awaited()
+    assert runner.last_raw_decision["planned_question_id"] == qa.id
+    assert not runner.last_decision_used_fallback
+
+
+def test_walkthrough_must_match_both_candidate_and_plan():
+    dossier = {"notable_projects": ["RocketQueue (SQL): worker service", "SearchCloud (Python)"]}
+    matches = runner_mod._project_matches_answer
+    assert matches(dossier, "I built Rocket Queue.", "How did RocketQueue handle failures?")
+    assert not matches(dossier, "I built Rocket Queue.", "What did SearchCloud do?")
+    assert not matches(dossier, "I worked with SQL workers.", "Which SQL workers did you use?")

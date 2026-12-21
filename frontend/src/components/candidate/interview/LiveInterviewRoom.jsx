@@ -854,7 +854,7 @@ export default function LiveInterviewRoom({
           terminateSession(
             'Interview startup timed out before the conductor was ready. Click Retry Connection to try again.'
           );
-        }, 15000);
+        }, 21000); // Allow the server to retry a stalled voice handshake.
       };
 
       ws.onopen = async () => {
@@ -900,6 +900,7 @@ export default function LiveInterviewRoom({
           } else if (msg.type === 'SessionReady') {
             clearStartupWatchdog();
             isHandshakeCompleteRef.current = true;
+            setErrorMessage('');
             const audioContext = audioCtxRef.current;
             if (audioContext && audioContext.state !== 'running') {
               setAudioActivationRequired(true);
@@ -968,13 +969,10 @@ export default function LiveInterviewRoom({
           } else if (msg.type === 'UIStatus') {
             const newStatus = msg.status;
             if (msg.phase) setPhase(msg.phase);
-            if (typeof msg.question_index === 'number') {
-              // P1-13: Clamp question_index >= 1000 to totalSections
-              if (msg.question_index >= 1000) {
-                setCurrentSection(totalSectionsRef.current);
-              } else {
-                setCurrentSection(msg.question_index + 1);
-              }
+            // Dynamic follow-ups share the current section. Their IDs
+            // start at 1000 and carry no progress information.
+            if (Number.isInteger(msg.question_index) && msg.question_index >= 0 && msg.question_index < 1000) {
+              setCurrentSection(Math.min(totalSectionsRef.current, msg.question_index + 1));
             }
 
             // Map UI status

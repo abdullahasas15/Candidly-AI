@@ -179,3 +179,15 @@ def test_decision_prefers_candidate_summary_when_present():
     r.candidate_summary = "Candidate: Jane (5.0 yrs). Background: Backend Engineer at Stripe."
     chosen = r.candidate_summary or r.script.get("job_summary")
     assert chosen.startswith("Candidate: Jane")
+
+
+def test_keyterms_prioritize_project_names_over_long_skills_lists():
+    from types import SimpleNamespace
+
+    resume = SimpleNamespace(parsed_structured_data={
+        "skills": [f"Skill{i}" for i in range(30)],
+        "work_experience": [{"company": "Blue River"}],
+        "projects": [{"name": "RocketQueue", "technologies": ["PostgreSQL"]}],
+    })
+    terms = _resume_keyterms(SimpleNamespace(resume=resume))[:20]
+    assert {"RocketQueue", "Blue River", "PostgreSQL"} <= set(terms)

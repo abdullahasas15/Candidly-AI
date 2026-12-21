@@ -268,6 +268,138 @@ def test_bedrock_cachepoint_payload_and_uncached_retry(monkeypatch):
     assert second["messages"][0]["content"] == [{"text": "STABLE PREFIX VOLATILE"}]
 
 
+def test_bedrock_model_defaults_and_fallback_chain(monkeypatch):
+    import backend.app.services.llm_router as lr
+    import backend.app.services.interview_v2.director as dr
+
+    monkeypatch.setattr(lr, "load_dotenv", lambda *a, **kw: False)
+    monkeypatch.delenv("modelId", raising=False)
+    monkeypatch.delenv("BEDROCK_FALLBACK_MODELS", raising=False)
+    monkeypatch.delenv("BEDROCK_FALLBACK_MODEL", raising=False)
+
+    assert lr.get_bedrock_model_id() == "apac.amazon.nova-pro-v1:0"
+    assert lr.get_bedrock_model_candidates() == [
+        "apac.amazon.nova-pro-v1:0",
+        "apac.amazon.nova-lite-v1:0",
+        "global.amazon.nova-2-lite-v1:0",
+    ]
+    assert lr.get_bedrock_model_candidates("apac.amazon.nova-lite-v1:0") == [
+        "apac.amazon.nova-lite-v1:0",
+        "global.amazon.nova-2-lite-v1:0",
+    ]
+    assert dr.BEDROCK_MODEL_FAST == "apac.amazon.nova-lite-v1:0"
+
+
+def test_bedrock_stream_falls_back_to_nova_lite(monkeypatch):
+    import backend.app.services.llm_router as lr
+
+    seen_urls = []
+    BODY = json.dumps({"delta": {"text": '{"decision":"ADVANCE","ack":"Got it."}'}}).encode()
+
+    class FakeStreamCtx:
+        def __init__(self, url):
+            self.url = url
+
+        async def __aenter__(self):
+            if "nova-pro" in self.url:
+                raise RuntimeError("429 ThrottlingException")
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        async def aiter_bytes(self):
+            yield BODY
+
+    class FakeClient:
+        def stream(self, method, url, headers=None, json=None, timeout=None):
+            seen_urls.append(url)
+            return FakeStreamCtx(url)
+
+    class FakeEventStreamBuffer:
+        def __init__(self):
+            self.chunks = []
+
+        def add_data(self, data):
+            self.chunks.append(data)
+
+        def __iter__(self):
+            class Ev:
+                def __init__(self, payload):
+                    self.payload = payload
+            return iter([Ev(c) for c in self.chunks])
+
+    monkeypatch.setattr(lr, "BEDROCK_CLIENT", type("M", (), {"get_async_client": lambda self: FakeClient()})())
+    monkeypatch.setattr(lr, "EventStreamBuffer", FakeEventStreamBuffer)
+    monkeypatch.setattr(lr, "get_bedrock_bearer_token", lambda: "tok")
+    monkeypatch.setattr(lr, "get_bedrock_region", lambda: "ap-southeast-2")
+    monkeypatch.setattr(
+        lr,
+        "get_bedrock_model_candidates",
+        lambda primary=None: ["apac.amazon.nova-pro-v1:0", "apac.amazon.nova-lite-v1:0"],
+    )
+
+    parsed, metrics = asyncio.run(lr.stream_decision_with_ack_first(
+        system_prompt="sys",
+        user_prompt="user",
+        max_output_tokens=50,
+    ))
+    assert len(seen_urls) == 2
+    assert "apac.amazon.nova-pro-v1:0" in seen_urls[0]
+    assert "apac.amazon.nova-lite-v1:0" in seen_urls[1]
+    assert parsed == {"decision": "ADVANCE", "ack": "Got it."}
+    assert metrics["provider"] == "bedrock"
+    assert metrics["model_name"] == "apac.amazon.nova-lite-v1:0"
+    assert metrics["error"] is None
+
+
+def test_bedrock_sync_adapter_and_backup_fall_back_to_nova_lite(monkeypatch):
+    import backend.app.services.llm_router as lr
+
+    seen_urls = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeSyncClient:
+        def post(self, url, headers=None, json=None, timeout=None):
+            seen_urls.append(url)
+            if "nova-pro" in url:
+                return FakeResp(429, {"message": "Throttling"})
+            return FakeResp(200, {"output": {"message": {"content": [{"text": '{"ok": true}'}]}}})
+
+    monkeypatch.setattr(lr, "BEDROCK_CLIENT", type("M", (), {"get_sync_client": lambda self: FakeSyncClient()})())
+    monkeypatch.setattr(lr, "get_bedrock_bearer_token", lambda: "tok")
+    monkeypatch.setattr(lr, "get_bedrock_region", lambda: "ap-southeast-2")
+    monkeypatch.setattr(
+        lr,
+        "get_bedrock_model_candidates",
+        lambda primary=None: ["apac.amazon.nova-pro-v1:0", "apac.amazon.nova-lite-v1:0"],
+    )
+
+    adapter = lr.BedrockModelsAdapter(lr.GEMINI_KEY_MANAGER)
+    res = adapter.generate_content(contents="ping")
+    assert res.text == '{"ok": true}'
+    assert "apac.amazon.nova-pro-v1:0" in seen_urls[0]
+    assert "apac.amazon.nova-lite-v1:0" in seen_urls[1]
+
+    seen_urls.clear()
+    content, model_tag = lr.call_backup_chat_sync(messages=[{"role": "user", "content": "ping"}], json_mode=True)
+    assert content == '{"ok": true}'
+    assert model_tag == "bedrock:apac.amazon.nova-lite-v1:0"
+    assert "apac.amazon.nova-pro-v1:0" in seen_urls[0]
+    assert "apac.amazon.nova-lite-v1:0" in seen_urls[1]
+
+
 # ---------------------------------------------------------------------------
 # Plan skeleton
 # ---------------------------------------------------------------------------
@@ -342,3 +474,45 @@ def test_dossier_compact_and_resume_aware():
     assert any("Backend Engineer at Stripe" in w for w in d["work_experience"])
     assert any("AGC" in p for p in d["notable_projects"])
     assert d["claims_to_verify"] == ["Shipped to production"]
+
+
+@pytest.mark.asyncio
+async def test_every_generated_slot_respects_recruiter_depth_and_one_question():
+    from backend.app.services.interview_v2.plan_writer import write_interview_script_plan
+
+    ctx = _ctx(max_followup_depth=1)
+    skeleton = build_plan_skeleton(ctx)
+
+    async def generate(system_prompt, user_prompt):
+        assert '"question_order"' not in user_prompt
+        return {"slots": [
+            {"id": slot.id, "text": f"How did you approach {slot.skill_name} for the queue? What happened next?"
+             if slot.stage == "technical" else slot.question_text}
+            for slot in skeleton.slots
+        ]}
+
+    plan, metrics = await write_interview_script_plan(skeleton, ctx, llm_fn=generate)
+    assert metrics["validation_passed"] and not metrics["fallback_used"]
+    assert any(slot.kind == "anchor_alt" for slot in plan.slots)
+    for slot in plan.slots:
+        if slot.stage == "technical":
+            assert slot.follow_up_depth_allowed == 1
+            assert slot.question_text.endswith("for the queue?")
+            assert slot.question_text.count("?") == 1
+
+
+
+@pytest.mark.asyncio
+async def test_bedrock_transport_warmup_has_no_payload_and_tolerates_timeout(monkeypatch):
+    import httpx
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.app.services import llm_router
+
+    client = MagicMock()
+    client.head = AsyncMock(side_effect=httpx.ConnectTimeout("slow connection"))
+    monkeypatch.setattr(llm_router.BEDROCK_CLIENT, "is_configured", lambda: True)
+    monkeypatch.setattr(llm_router.BEDROCK_CLIENT, "get_async_client", lambda: client)
+    monkeypatch.setattr(llm_router, "get_bedrock_region", lambda: "ap-southeast-2")
+    await llm_router.warm_bedrock_transport()
+    client.head.assert_awaited_once_with("https://bedrock-runtime.ap-southeast-2.amazonaws.com/", timeout=10.0)
+    client.post.assert_not_called()

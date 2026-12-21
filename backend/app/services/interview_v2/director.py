@@ -44,7 +44,7 @@ logger = logging.getLogger("candidly.interview_v2.director")
 # Configuration & Environment Variables
 # -----------------------------------------------------------------------------
 
-BEDROCK_MODEL_FAST = os.getenv("BEDROCK_MODEL_FAST", os.getenv("modelId", "apac.amazon.nova-lite-v1:0")).strip()
+BEDROCK_MODEL_FAST = os.getenv("BEDROCK_MODEL_FAST", "apac.amazon.nova-lite-v1:0").strip()
 BEDROCK_MODEL_DIRECTOR = os.getenv("BEDROCK_MODEL_DIRECTOR", "apac.amazon.nova-pro-v1:0").strip()
 INTERVIEW_DIRECTOR_MAX_TOKENS = int(os.getenv("INTERVIEW_DIRECTOR_MAX_TOKENS", "600"))
 INTERVIEW_DIRECTOR_TEMPERATURE = float(os.getenv("INTERVIEW_DIRECTOR_TEMPERATURE", "0.35"))

@@ -8,6 +8,7 @@ from backend.app.main import app
 from backend.app.database import engine, Base, AsyncSessionLocal
 from backend.app import models
 from backend.app.services.auth import decode_access_token
+from backend.app.services.blueprint import ensure_job_blueprint
 
 async def test_auth_and_candidate_flow():
     print("=================================================================")
@@ -125,6 +126,8 @@ async def test_auth_and_candidate_flow():
                     "priority_tier": "P0",
                     "weight_percentage": 60.0,
                     "rubric_l1": "Basic file I/O knowledge.",
+                    "rubric_l2": "Explains how immutable tables and write-ahead logs support recovery.",
+                    "rubric_l4": "Balances throughput against write amplification in a production storage engine.",
                     "rubric_l3": "Designs RocksDB / LSM compaction policies.",
                     "rubric_l5": "Authors custom write-ahead-log & memtable zero-copy engines."
                 },
@@ -134,7 +137,9 @@ async def test_auth_and_candidate_flow():
                     "priority_tier": "P0",
                     "weight_percentage": 40.0,
                     "rubric_l1": "Standard mutex locks.",
+                    "rubric_l2": "Identifies data races and protects shared state using locks.",
                     "rubric_l3": "Atomic primitives (CAS) and deadlock avoidance.",
+                    "rubric_l4": "Measures contention and diagnoses tail latency under load.",
                     "rubric_l5": "Implements cache-coherent lock-free queues with formal memory barrier semantics."
                 }
             ],
@@ -184,6 +189,13 @@ async def test_auth_and_candidate_flow():
             "expected_salary": 195000.0,
             "expected_salary_currency": "USD"
         }
+        # Job creation alone does not publish the blueprint.
+        blocked = await client.post("/api/applications", json=application_payload, headers=candidate_headers)
+        assert blocked.status_code == 400 and "blueprint" in blocked.json()["detail"]
+        async with AsyncSessionLocal() as db:
+            blueprint = await ensure_job_blueprint(db, job_id)
+            assert blueprint.status == "approved", blueprint.validation_report
+
         apply_res = await client.post("/api/applications", json=application_payload, headers=candidate_headers)
         assert apply_res.status_code == 201, f"Application submission failed: {apply_res.text}"
         app_record = apply_res.json()
@@ -211,7 +223,7 @@ async def test_auth_and_candidate_flow():
 
     print("\n=================================================================")
     print("ALL AUTHENTICATION, AUTHORIZATION & APPLICATION TESTS PASSED!")
-    print("1. Database cleanly wiped.")
+    print("1. Existing data preserved and blueprint publication verified.")
     print("2. Production bcrypt & JWT authentication fully verified.")
     print("3. Candidate email/password authentication fully verified.")
     print("4. Job postings appear in candidate dashboard.")

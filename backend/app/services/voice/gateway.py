@@ -119,6 +119,28 @@ def _resume_keyterms(application) -> List[str]:
             return None
         return text
 
+    # Preserve project and employer names before a long skills list
+    # consumes the session's twenty keyterm slots.
+    for job in raw.get("work_experience") or raw.get("experience") or []:
+        if isinstance(job, dict):
+            t = _clean(job.get("company") or job.get("name"))
+            if t:
+                terms.append(t)
+
+    for proj in raw.get("projects") or []:
+        if isinstance(proj, dict):
+            t = _clean(proj.get("name") or proj.get("title"))
+            if t:
+                terms.append(t)
+
+    for proj in raw.get("projects") or []:
+        if isinstance(proj, dict):
+            technologies = proj.get("technologies") or proj.get("skills") or []
+            for tech in technologies if isinstance(technologies, list) else []:
+                t = _clean(tech)
+                if t:
+                    terms.append(t)
+
     skills = raw.get("skills") or {}
     if isinstance(skills, dict):
         for values in skills.values():
@@ -132,22 +154,6 @@ def _resume_keyterms(application) -> List[str]:
             t = _clean(v)
             if t:
                 terms.append(t)
-
-    for job in raw.get("work_experience") or raw.get("experience") or []:
-        if isinstance(job, dict):
-            t = _clean(job.get("company") or job.get("name"))
-            if t:
-                terms.append(t)
-
-    for proj in raw.get("projects") or []:
-        if isinstance(proj, dict):
-            t = _clean(proj.get("name") or proj.get("title"))
-            if t:
-                terms.append(t)
-            for tech in proj.get("technologies") or proj.get("skills") or []:
-                t = _clean(tech)
-                if t:
-                    terms.append(t)
 
     return terms
 
@@ -171,7 +177,7 @@ async def get_session_keyterms(session_id: str) -> List[str]:
         if not term:
             return
         cleaned = term.strip()
-        if not cleaned:
+        if not cleaned or len(cleaned.split()) > 4:
             return
         lower = cleaned.lower()
         if lower not in seen and len(keyterms) < 20:

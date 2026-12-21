@@ -1087,7 +1087,7 @@ describe('LiveInterviewRoom Component', () => {
     vi.useRealTimers();
   });
 
-  it('clamps question_index >= 1000 to totalSections', async () => {
+  it('keeps progress on the active section during a dynamic follow-up', async () => {
     render(
       <LiveInterviewRoom
         sessionId="sess-section-clamp"
@@ -1104,11 +1104,12 @@ describe('LiveInterviewRoom Component', () => {
 
     act(() => {
       ws.onmessage({ data: JSON.stringify({ type: 'SessionConnected', question_count: 6 }) });
+      ws.onmessage({ data: JSON.stringify({ type: 'UIStatus', status: 'listening', question_index: 2 }) });
       ws.onmessage({ data: JSON.stringify({ type: 'UIStatus', status: 'listening', question_index: 1001 }) });
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('progress-indicator')).toHaveTextContent('Section 6 of 6');
+      expect(screen.getByTestId('progress-indicator')).toHaveTextContent('Section 3 of 6');
     });
   });
 

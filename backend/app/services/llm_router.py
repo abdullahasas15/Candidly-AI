@@ -36,9 +36,15 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Provider & Model Defaults
 # ---------------------------------------------------------------------------
+DEFAULT_BEDROCK_MODEL_ID = "apac.amazon.nova-pro-v1:0"
+DEFAULT_BEDROCK_FALLBACK_MODELS = (
+    "apac.amazon.nova-lite-v1:0",
+    "global.amazon.nova-2-lite-v1:0",
+)
+
 BEDROCK_BEARER_TOKEN = os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip()
 BEDROCK_REGION = os.getenv("region_name", "ap-southeast-2").strip()
-BEDROCK_MODEL_ID = os.getenv("modelId", "apac.amazon.nova-lite-v1:0").strip()
+BEDROCK_MODEL_ID = os.getenv("modelId", DEFAULT_BEDROCK_MODEL_ID).strip() or DEFAULT_BEDROCK_MODEL_ID
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -256,7 +262,67 @@ def get_bedrock_bearer_token() -> Optional[str]:
 
 def get_bedrock_model_id() -> str:
     load_dotenv()
-    return os.getenv("modelId", "apac.amazon.nova-lite-v1:0").strip()
+    return os.getenv("modelId", DEFAULT_BEDROCK_MODEL_ID).strip() or DEFAULT_BEDROCK_MODEL_ID
+
+
+def get_bedrock_fallback_models() -> List[str]:
+    """Return ordered Bedrock fallback model IDs (comma-separated BEDROCK_FALLBACK_MODELS)."""
+    load_dotenv()
+    raw = os.getenv("BEDROCK_FALLBACK_MODELS", "").strip()
+    if raw:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    single = os.getenv("BEDROCK_FALLBACK_MODEL", "").strip()
+    if single:
+        return [single]
+    return list(DEFAULT_BEDROCK_FALLBACK_MODELS)
+
+
+def get_bedrock_model_candidates(primary_model_id: Optional[str] = None) -> List[str]:
+    """Return deduplicated Bedrock model chain: primary first, then configured fallbacks."""
+    primary = (primary_model_id or "").strip() or get_bedrock_model_id()
+    seen: set[str] = set()
+    candidates: List[str] = []
+    for mid in [primary, *get_bedrock_fallback_models()]:
+        if mid and mid not in seen:
+            seen.add(mid)
+            candidates.append(mid)
+    return candidates
+
+
+def _post_bedrock_converse_sync(
+    token: str,
+    region: str,
+    body: Dict[str, Any],
+    timeout: float,
+    primary_model_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Try synchronous Bedrock /converse across primary and fallback models.
+
+    Returns (raw_text, model_used, last_error).
+    """
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    sync_client = BEDROCK_CLIENT.get_sync_client()
+    last_error: Optional[str] = None
+
+    for candidate_model_id in get_bedrock_model_candidates(primary_model_id):
+        url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{candidate_model_id}/converse"
+        try:
+            resp = sync_client.post(url, headers=headers, json=body, timeout=timeout)
+            if resp.status_code == 200:
+                data = resp.json()
+                raw = data.get("output", {}).get("message", {}).get("content", [{}])[0].get("text", "")
+                return raw, candidate_model_id, None
+            last_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            logger.warning("Bedrock converse (%s) returned %s", candidate_model_id, last_error)
+        except Exception as bed_exc:
+            last_error = str(bed_exc)[:160]
+            logger.warning("Bedrock converse (%s) error: %s", candidate_model_id, last_error)
+
+    return None, None, last_error
 
 
 def get_bedrock_region() -> str:
@@ -319,6 +385,18 @@ class BedrockConverseClient:
 
 
 BEDROCK_CLIENT = BedrockConverseClient()
+
+
+async def warm_bedrock_transport() -> None:
+    """Open a pooled TLS connection during the greeting, without invoking a model."""
+    if not BEDROCK_CLIENT.is_configured():
+        return
+    try:
+        # Only transport readiness matters. The root need not return a 2xx.
+        client = BEDROCK_CLIENT.get_async_client()
+        await client.head(f"https://bedrock-runtime.{get_bedrock_region()}.amazonaws.com/", timeout=10.0)
+    except httpx.HTTPError as exc:
+        logger.debug("Bedrock connection warm-up unavailable: %s", type(exc).__name__)
 
 
 class GeminiCircuitBreaker:
@@ -491,13 +569,6 @@ class BedrockModelsAdapter:
         if token:
             try:
                 region = get_bedrock_region()
-                model_id = get_bedrock_model_id()
-                url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse"
-                headers = {
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                }
 
                 def _extract_text(obj: Any) -> str:
                     if obj is None:
@@ -545,15 +616,10 @@ class BedrockModelsAdapter:
                 if system_list:
                     body["system"] = system_list
 
-                sync_client = BEDROCK_CLIENT.get_sync_client()
-                resp = sync_client.post(url, headers=headers, json=body, timeout=45.0)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    raw = data.get("output", {}).get("message", {}).get("content", [{}])[0].get("text", "")
+                raw, used_model, _err = _post_bedrock_converse_sync(token, region, body, timeout=45.0)
+                if raw is not None:
                     cleaned = clean_json_markdown(raw) if json_mode else raw
                     return GenerateContentResponse(cleaned)
-                else:
-                    logger.warning("Bedrock generate_content returned %d: %s", resp.status_code, resp.text[:120])
             except Exception as bed_exc:
                 logger.warning("Bedrock generate_content error: %s", bed_exc)
 
@@ -685,17 +751,15 @@ async def stream_decision_with_ack_first(
         "error": None,
     }
 
-    # 1. Primary: Amazon Bedrock ConverseStream
+    # 1. Primary: Amazon Bedrock ConverseStream (with Bedrock model fallback chain)
     token = get_bedrock_bearer_token()
     region = get_bedrock_region()
-    effective_model_id = model_id or get_bedrock_model_id()
+    candidates = get_bedrock_model_candidates(model_id)
 
     if token:
         call_metrics["provider"] = "bedrock"
-        call_metrics["model_name"] = effective_model_id
+        call_metrics["model_name"] = candidates[0]
         call_metrics["region"] = region
-        logger.info("Bedrock decision call started: Region=%s, Model=%s", region, effective_model_id)
-        url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{effective_model_id}/converse-stream"
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -706,9 +770,12 @@ async def stream_decision_with_ack_first(
             and bool(user_volatile_suffix)
             and os.getenv("INTERVIEW_BEDROCK_PROMPT_CACHE", "1").lower() not in ("0", "false", "off")
         )
+        streamed_ack_sent = False
 
-        async def _bedrock_attempt(with_cache: bool) -> Optional[Dict[str, Any]]:
+        async def _bedrock_attempt(candidate_model_id: str, with_cache: bool) -> Optional[Dict[str, Any]]:
             """One Bedrock ConverseStream attempt; returns parsed dict or raises."""
+            nonlocal streamed_ack_sent
+            url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{candidate_model_id}/converse-stream"
             if with_cache:
                 system_blocks = [{"text": system_prompt}, {"cachePoint": {"type": "default"}}]
                 content_blocks = [
@@ -728,9 +795,11 @@ async def stream_decision_with_ack_first(
             client = BEDROCK_CLIENT.get_async_client()
             buffer = EventStreamBuffer()
             tokens: List[str] = []
-            ack_emitted = False
 
-            async with client.stream("POST", url, headers=headers, json=attempt_payload, timeout=request_timeout) as resp:
+            # Fail over a stalled handshake early without cutting off a
+            # healthy stream that needs longer to produce its first token.
+            timeout = httpx.Timeout(request_timeout, connect=min(1.8, request_timeout))
+            async with client.stream("POST", url, headers=headers, json=attempt_payload, timeout=timeout) as resp:
                 resp.raise_for_status()
                 async for chunk in resp.aiter_bytes():
                     buffer.add_data(chunk)
@@ -744,10 +813,10 @@ async def stream_decision_with_ack_first(
                                 tokens.append(delta)
                                 full_so_far = "".join(tokens)
 
-                                if not ack_emitted:
+                                if not streamed_ack_sent:
                                     parsed_action_ack = extract_action_and_ack_from_json_stream(full_so_far)
                                     if parsed_action_ack is not None:
-                                        ack_emitted = True
+                                        streamed_ack_sent = True
                                         call_metrics["ack_emitted_ms"] = round((time.time() - t0) * 1000.0, 1)
                                         if on_ack_ready:
                                             act = str(parsed_action_ack.get("action") or "follow_up").strip()
@@ -756,7 +825,7 @@ async def stream_decision_with_ack_first(
                                     else:
                                         parsed_ack = extract_ack_from_json_stream(full_so_far)
                                         if parsed_ack is not None:
-                                            ack_emitted = True
+                                            streamed_ack_sent = True
                                             call_metrics["ack_emitted_ms"] = round((time.time() - t0) * 1000.0, 1)
                                             if on_ack_ready:
                                                 on_ack_ready(("follow_up", str(parsed_ack).strip()))
@@ -775,24 +844,28 @@ async def stream_decision_with_ack_first(
             parsed = json.loads(cleaned_json)
             return parsed if isinstance(parsed, dict) else None
 
-        for with_cache in ((True, False) if use_prompt_cache else (False,)):
-            try:
-                parsed_decision = await _bedrock_attempt(with_cache)
-                call_metrics["total_ms"] = round((time.time() - t0) * 1000.0, 1)
-                call_metrics["prompt_cache"] = with_cache
-                if isinstance(parsed_decision, dict):
-                    return parsed_decision, call_metrics
-            except Exception as bed_exc:
-                err_str = str(bed_exc)
-                if with_cache and any(
-                    marker in err_str.lower()
-                    for marker in ("cachepoint", "cache point", "cache", "400", "validation")
-                ):
-                    logger.warning("Bedrock rejected cachePoint payload (%s); retrying without prompt caching", err_str[:120])
-                    continue
-                logger.warning("Amazon Bedrock stream call failed (%s): %s", type(bed_exc).__name__, bed_exc)
-                call_metrics["error"] = str(bed_exc)[:120]
-                break
+        for candidate_model_id in candidates:
+            call_metrics["model_name"] = candidate_model_id
+            logger.info("Bedrock decision call started: Region=%s, Model=%s", region, candidate_model_id)
+            for with_cache in ((True, False) if use_prompt_cache else (False,)):
+                try:
+                    parsed_decision = await _bedrock_attempt(candidate_model_id, with_cache)
+                    call_metrics["total_ms"] = round((time.time() - t0) * 1000.0, 1)
+                    call_metrics["prompt_cache"] = with_cache
+                    call_metrics["error"] = None
+                    if isinstance(parsed_decision, dict):
+                        return parsed_decision, call_metrics
+                except Exception as bed_exc:
+                    err_str = str(bed_exc)
+                    if with_cache and any(
+                        marker in err_str.lower()
+                        for marker in ("cachepoint", "cache point", "cache", "400", "validation")
+                    ):
+                        logger.warning("Bedrock (%s) rejected cachePoint payload (%s); retrying without prompt caching", candidate_model_id, err_str[:120])
+                        continue
+                    logger.warning("Amazon Bedrock stream call (%s) failed (%s): %s", candidate_model_id, type(bed_exc).__name__, bed_exc)
+                    call_metrics["error"] = str(bed_exc)[:120]
+                    break
 
     if not can_failover_candidate_data():
         call_metrics["total_ms"] = round((time.time() - t0) * 1000, 1)
@@ -903,18 +976,11 @@ def call_backup_chat_sync(
         else:
             formatted_messages.insert(0, {"role": "system", "content": json_instruction})
 
-    # 0. Try Amazon Bedrock (Highest priority)
+    # 0. Try Amazon Bedrock (Highest priority, with Bedrock model fallback chain)
     bedrock_token = get_bedrock_bearer_token()
     if bedrock_token:
         try:
             region = get_bedrock_region()
-            model_id = get_bedrock_model_id()
-            url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse"
-            headers = {
-                "Authorization": f"Bearer {bedrock_token}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            }
             system_list = []
             converse_messages = []
             for m in formatted_messages:
@@ -934,15 +1000,10 @@ def call_backup_chat_sync(
             if system_list:
                 body["system"] = system_list
 
-            sync_client = BEDROCK_CLIENT.get_sync_client()
-            resp = sync_client.post(url, headers=headers, json=body, timeout=timeout)
-            if resp.status_code == 200:
-                data = resp.json()
-                raw = data.get("output", {}).get("message", {}).get("content", [{}])[0].get("text", "")
+            raw, used_model, _err = _post_bedrock_converse_sync(bedrock_token, region, body, timeout=timeout)
+            if raw is not None:
                 content = clean_json_markdown(raw) if json_mode else raw
-                return content, f"bedrock:{model_id}"
-            else:
-                logger.warning("Bedrock call_backup_chat_sync returned status %d: %s", resp.status_code, resp.text[:120])
+                return content, f"bedrock:{used_model}"
         except Exception as bed_exc:
             logger.warning("Bedrock call_backup_chat_sync failed: %s; falling back to next provider", bed_exc)
 
@@ -1013,40 +1074,37 @@ def verify_backup_structured_output() -> Dict[str, Any]:
 # Health Checks & Diagnostics
 # ---------------------------------------------------------------------------
 def check_bedrock_health() -> Dict[str, Any]:
-    """Test primary Amazon Bedrock API connectivity."""
+    """Test primary Amazon Bedrock API connectivity (falling back across Bedrock chain)."""
     token = get_bedrock_bearer_token()
     if not token:
         return {"status": "unconfigured", "error": "No AWS_BEARER_TOKEN_BEDROCK in .env"}
 
     region = get_bedrock_region()
-    model_id = get_bedrock_model_id()
-    url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse"
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    primary_model = get_bedrock_model_id()
     payload = {"messages": [{"role": "user", "content": [{"text": "ping"}]}]}
 
     t0 = time.perf_counter()
-    try:
-        client = BEDROCK_CLIENT.get_sync_client()
-        resp = client.post(url, headers=headers, json=payload, timeout=8.0)
-        resp.raise_for_status()
-        lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    raw, used_model, last_err = _post_bedrock_converse_sync(token, region, payload, timeout=8.0)
+    lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    if raw is not None and used_model:
         return {
             "status": "ok",
             "provider": "bedrock",
-            "model": model_id,
+            "model": used_model,
+            "primary_model": primary_model,
+            "fallback_used": used_model != primary_model,
             "region": region,
             "latency_ms": lat,
             "error": None,
         }
-    except Exception as exc:
-        lat = round((time.perf_counter() - t0) * 1000.0, 1)
-        return {
-            "status": "error",
-            "provider": "bedrock",
-            "model": model_id,
-            "latency_ms": lat,
-            "error": str(exc)[:120],
-        }
+    return {
+        "status": "error",
+        "provider": "bedrock",
+        "model": primary_model,
+        "region": region,
+        "latency_ms": lat,
+        "error": (last_err or "Bedrock request failed")[:120],
+    }
 
 
 def check_gemini_health() -> Dict[str, Any]:

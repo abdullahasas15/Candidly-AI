@@ -647,3 +647,46 @@ def test_rejected_followup_does_not_repeat_previous_question():
     assert anchor.question_text not in spoken
     assert "Moving forward" not in spoken
     assert state.current_skill_index == 1
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_intro_followups_never_consume_or_skip_first_skill(timeout):
+    plan = _make_plan()
+    for q in plan["questions"]:
+        q["question_index"] *= 2
+    plan["questions"][1].update(id="intro", follow_up_depth_allowed=1)
+    plan["questions"].insert(2, _mk_q(
+        3, "resume_probe", "", "What did you build for RocketQueue?",
+        id="project", stage="background", follow_up_depth_allowed=1,
+    ))
+    s, _ = start_session(plan)
+    s, _ = say_done(s, 2000)
+    s, _ = step(s, ReadyButton(now_ms=2100))
+    s, _ = say_done(s, 3000)
+
+    for start, parent, question in [
+        (4000, "intro", "What attracted you to working with queues?"),
+        (9000, "project", "How did the workers handle a duplicate message?"),
+    ]:
+        assert s.phase == ConductorPhase.INTRO
+        assert s.current_skill_index == -1
+        s, _, req = _commit_and_request(s, "I built queue workers for Distributed Systems.", start)
+        assert req.followups_used == 0
+        s, _ = step(s, DecisionReady(token=req.token, decision={
+            "action": "follow_up", "question": question,
+        }, now_ms=start + 700))
+        assert s.parent_slot_id == parent
+        assert s.topic_index == 0
+        s, _ = say_done(s, start + 1200)
+        s, _, req = _commit_and_request(s, "Distributed Systems was the main focus of this project.", start + 1800)
+        assert req.followups_used == 1
+        s, effects = step(s, DecisionReady(token=req.token, decision=None if timeout else {
+            "action": "follow_up", "question": "How did the workers restart after failures?",
+        }, now_ms=start + 2500))
+        assert "restart" not in _first_speak(effects).text
+        s, _ = say_done(s, start + 3500)
+
+    assert s.phase == ConductorPhase.SKILL_ANCHOR
+    assert s.current_skill_index == 0
+    assert s.followups_used_per_skill["Python"] == 0
+    assert "concurrency" in _first_speak(effects).text

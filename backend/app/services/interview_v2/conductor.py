@@ -771,6 +771,7 @@ class ConductorState:
     # skill_name -> {"anchor": PlanQuestion, "anchor_alt": PlanQuestion, "escalation": PlanQuestion, "probes": [...]}
     skill_questions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     escalation_used_for_skill: Dict[str, bool] = field(default_factory=dict)
+    intro_followups_used: int = 0
     followups_used_per_skill: Dict[str, int] = field(default_factory=dict)
     clarify_used_per_skill: Dict[str, bool] = field(default_factory=dict)
     covered_expectations_per_skill: Dict[str, List[str]] = field(default_factory=dict)
@@ -2461,6 +2462,9 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
                 effects.append(EmitUI(status="completed", payload={"message": "Interview session finished"}))
                 return new_state, effects
 
+            # A client can send playback-ended without a playback-started
+            # receipt. The next answer belongs to the new question either way.
+            new_state.phase_before_commit = None
             # Normal question speech done: candidate's turn begins
             new_state.question_active_at_ms = event.now_ms
             new_state.silence_nudge_emitted = False
@@ -3073,7 +3077,7 @@ def _commit_current_turn(state: ConductorState, now_ms: int) -> Tuple[ConductorS
             anchor_alt_text = ""
             expectations = []
             stretch_expectations = []
-            followups_used = 0
+            followups_used = state.intro_followups_used
             time_left_ms = 300000
         else:
             if state.current_skill_index >= len(state.skill_names):
@@ -3362,39 +3366,16 @@ def validate_and_apply_decision(
         state.decision_start_ms = 0
         return state, effects
 
-    # 2.5 Intro phase: Allow dynamic LLM question generation, or transition to the first skill anchor
-    if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO or state.current_skill_index < 0:
-        llm_q = ((decision.get("question") or decision.get("follow_up_question") or "") if isinstance(decision, dict) else "").strip()
-        if llm_q:
-            question_text = llm_q
-        else:
-            action = "new_topic"
-            # Background-family continuation: if a background question follows in plan order
-            # and hasn't been asked, ask it next instead of jumping to skills.
-            next_bg = None
-            for q in sorted(state.questions, key=lambda x: x.question_index):
-                if (
-                    q.question_index > state.current_question_index
-                    and q.kind in ("background", "resume_probe")
-                    and q.question_text not in state.asked_questions_history
-                ):
-                    next_bg = q
-                    break
-            if next_bg is not None:
-                question_text = next_bg.question_text
-                target_skill = ""
-                if not transition_prefix:
-                    transition_prefix = "Great to meet you."
-            else:
-                if state.skill_names:
-                    target_skill = state.skill_names[0]
-                elif not target_skill:
-                    target_skill = ""
-                anchor_q = state.skill_questions.get(target_skill, {}).get("anchor") if target_skill else None
-                if anchor_q:
-                    question_text = anchor_q.question_text
-                if not transition_prefix:
-                    transition_prefix = f"Let's begin with {target_skill}."
+    in_intro = state.phase == ConductorPhase.INTRO or state.phase_before_commit == ConductorPhase.INTRO
+    if in_intro:
+        # Dynamic question indices are outside the plan. Resolve the original
+        # slot so a timeout after a follow-up still reaches the résumé walkthrough.
+        parent = next((q for q in state.questions if state.parent_slot_id and q.id == state.parent_slot_id), curr_q)
+        depth = parent.follow_up_depth_allowed if parent else 1
+        if (action in ("follow_up", "clarify") and state.intro_followups_used >= depth
+                or action == "new_topic" and not question_text
+                or no_experience or looks_like_no_knowledge_answer(answer)):
+            is_valid = False
 
     # 2.6 Repeat-request / connectivity guard: when the committed "answer" is
     # actually the candidate saying they never saw or heard the question (e.g.
@@ -3493,15 +3474,10 @@ def validate_and_apply_decision(
                 chosen_q = sq.get("probes")[0]
                 question_text = chosen_q.question_text
             else:
-                # Fallback to anchor if nothing else exists
-                anchor_q = sq.get("anchor")
-                if anchor_q and anchor_q.question_text:
-                    chosen_q = anchor_q
-                    question_text = anchor_q.question_text
-                elif question_text and question_text.strip():
-                    pass
-                else:
-                    question_text = question_text.strip() or "Could you walk me through a similar scenario if you had faced this?"
+                # No candidate-specific alternative exists for this slot.
+                action = "new_topic"
+                question_text = ""
+                target_skill = ""
             # Brief spoken bridge so the swap does not feel abrupt, but never
             # duplicate a spoken ack ("No problem." ack + "No problem." transition).
             if not transition_prefix and not ack:
@@ -3549,10 +3525,10 @@ def validate_and_apply_decision(
 
     # 6. Expectations & progression checks (unless transitioning from INTRO)
     if is_valid and state.phase != ConductorPhase.INTRO and state.phase_before_commit != ConductorPhase.INTRO and action not in ("off_topic", "rephrase"):
-        curr_covered = set(state.covered_expectations_per_skill.get(curr_skill, []))
-        for exp in covered_exps:
-            curr_covered.add(exp.strip().lower())
-        state.covered_expectations_per_skill[curr_skill] = list(curr_covered)
+        # Normalize restored checkpoints as well as newly covered points.
+        previous = state.covered_expectations_per_skill.get(curr_skill, [])
+        curr_covered = {exp.strip().lower() for exp in [*previous, *covered_exps] if isinstance(exp, str) and exp.strip()}
+        state.covered_expectations_per_skill[curr_skill] = sorted(curr_covered)
 
         all_core_covered = False
         if core_expectations:
@@ -3573,7 +3549,7 @@ def validate_and_apply_decision(
             all_core_covered
             and not all_stretch_covered
             and time_left > 120000
-            and followups_used < 2
+            and followups_used < max_followups
             and not state.escalation_used_for_skill.get(curr_skill, False)
         ):
             # Stretch escalation
@@ -3647,45 +3623,27 @@ def validate_and_apply_decision(
         target_skill = ""
         transition_prefix = ""
         ack = ""
-        if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO:
+        if in_intro:
             action = "new_topic"
-            # Background-family continuation first (projects walkthrough):
-            # identical rule to the validated-decision intro override.
-            next_bg_fb = None
-            for q in sorted(state.questions, key=lambda x: x.question_index):
-                if (
-                    q.question_index > state.current_question_index
-                    and q.kind in ("background", "resume_probe")
-                    and q.question_text not in state.asked_questions_history
-                ):
-                    next_bg_fb = q
-                    break
-            if next_bg_fb is not None:
-                question_text = next_bg_fb.question_text
-                target_skill = ""
-                transition_prefix = "Great to meet you."
-            else:
-                # Context-aware fallback: check candidate answer for mentioned skills
-                ans_lower = (state.committed_answer or "").lower()
-                target_skill = ""
-                for s in state.skill_names:
-                    if s.lower() in ans_lower or any(w.lower() in ans_lower for w in s.split() if len(w) > 4 and w.lower() not in STOPWORDS):
-                        target_skill = s
-                        break
-                if not target_skill and state.skill_names:
-                    target_skill = state.skill_names[0]
-
-                # Explicitly mark degraded intro path in director memory
-                state.director_memory["degraded_intro"] = True
-                anchor_q = state.skill_questions.get(target_skill, {}).get("anchor") if target_skill else None
+            # Advance in plan order. Mentioning a later skill during the
+            # introduction must never skip an earlier required competency.
+            next_bg = next((q for q in state.questions
+                            if q.kind in ("background", "resume_probe")
+                            and q.question_text not in state.asked_questions_history
+                            and q is not parent), None)
+            if next_bg:
+                question_text = next_bg.question_text
+            elif state.skill_names:
+                target_skill = state.skill_names[0]
+                anchor_q = state.skill_questions.get(target_skill, {}).get("anchor")
                 question_text = anchor_q.question_text if anchor_q else ""
-                transition_prefix = f"Thanks for sharing that background. Let's start with {target_skill}."
+            state.director_memory["degraded_intro"] = True
         else:
             # No-knowledge guard for the deterministic fallback too: never pick a
             # probe or a clarify when the candidate just said they don't know.
             if looks_like_no_knowledge_answer(answer) and state.phase != ConductorPhase.CANDIDATE_QA:
                 anchor_alt_q = sq.get("anchor_alt")
-                if anchor_alt_q and not state.hypothetical_used_per_skill.get(curr_skill, False):
+                if anchor_alt_q and followups_used < max_followups and not state.hypothetical_used_per_skill.get(curr_skill, False):
                     state.hypothetical_used_per_skill[curr_skill] = True
                     action = "follow_up"
                     chosen_q = anchor_alt_q
@@ -3712,7 +3670,7 @@ def validate_and_apply_decision(
             if (
                 max_overlap >= 2
                 and best_probe
-                and followups_used < 2
+                and followups_used < max_followups
                 and time_left >= 60000
                 and not looks_like_no_knowledge_answer(answer)
             ):
@@ -3727,7 +3685,7 @@ def validate_and_apply_decision(
             elif (
                 not has_plan and count_words(answer) < 15
                 and not state.clarify_used_per_skill.get(curr_skill, False)
-                and followups_used < 2
+                and followups_used < max_followups
                 and time_left >= 60000
                 and not looks_like_no_knowledge_answer(answer)
             ):
@@ -3794,7 +3752,7 @@ def validate_and_apply_decision(
             if question_text:
                 existing = None
                 planned_q_id = decision.get("planned_question_id") if isinstance(decision, dict) else None
-                if planned_q_id:
+                if planned_q_id and is_valid:
                     existing = next((q for q in state.questions if getattr(q, "id", None) == planned_q_id or getattr(q, "probe_id", None) == planned_q_id), None)
                 if not existing:
                     existing = next((q for q in state.questions if normalize_text(q.question_text) == normalize_text(question_text)), None)
@@ -3824,7 +3782,14 @@ def validate_and_apply_decision(
                     state.current_slot_id = getattr(anchor_q, "id", None) or getattr(anchor_q, "probe_id", None)
                     state.parent_slot_id = None
 
-            if not transition_prefix and not state.current_slot_id:
+            if next_q and next_q.kind in ("background", "resume_probe"):
+                state.phase = ConductorPhase.INTRO
+                state.current_skill_index = -1
+                state.current_skill_start_ms = 0
+                state.intro_followups_used = 0
+                state.topic_index = 0
+                curr_skill = "Introduction"
+            elif not transition_prefix and not state.current_slot_id:
                 if state.phase_before_commit == ConductorPhase.INTRO:
                     transition_prefix = f"Let's begin with {next_skill}."
                 else:
@@ -3854,12 +3819,13 @@ def validate_and_apply_decision(
         # action in ("follow_up", "clarify")
         if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO or state.current_skill_index < 0:
             state.phase = ConductorPhase.INTRO
+            state.intro_followups_used += 1
         else:
             state.phase = ConductorPhase.SKILL_FOLLOWUP
             state.followups_used_per_skill[curr_skill] = followups_used + 1
         state.parent_slot_id = state.parent_slot_id or state.current_slot_id or (getattr(curr_q, "id", None) if curr_q else None)
         state.current_slot_id = None
-        state.topic_index = state.current_skill_index + 1 if 0 <= state.current_skill_index < len(state.skill_names) else 1
+        state.topic_index = max(0, state.current_skill_index + 1)
 
         if raw_action == "escalate" or (action == "follow_up" and (chosen_q and getattr(chosen_q, "kind", "") == "escalation")):
             ans_words = set(w for w in re.findall(r"\b[a-zA-Z]{3,}\b", answer.lower()) if w not in STOPWORDS)

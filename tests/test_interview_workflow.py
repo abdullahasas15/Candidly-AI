@@ -169,11 +169,24 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
         assert text.strip()
         yield pcm
 
+    monkeypatch.setattr(router, "warm_bedrock_transport", AsyncMock())
     flux = AsyncMock()
     flux.stream_events = events
     speech = MagicMock(voice="test", speak=speak, connect=AsyncMock(), close=AsyncMock(), cancel=AsyncMock())
     monkeypatch.setattr(router, "FluxSTTClient", lambda **kwargs: flux)
     monkeypatch.setattr(router, "AuraTTSClient", lambda **kwargs: speech)
+    # A transient provider timeout must leave the session available to retry
+    # with a new single-use ticket, without advancing the greeting.
+    flux.wait_until_ready.side_effect = [TimeoutError("handshake timed out"), None]
+    with client.websocket_connect(f"/ws/interview/{sid}?ticket={ticket}") as socket:
+        failure = socket.receive_json()
+        assert failure["type"] == "SessionError" and failure["retryable"]
+        assert socket.receive()["code"] == 1012
+    flux.stop.assert_awaited_once()
+    speech.close.assert_awaited_once()
+    speech.connect.assert_awaited_once()
+    speech.connect.reset_mock()
+    ticket = client.post(route + "/ws-ticket", headers=headers).json()["ticket"]
     with client.websocket_connect(f"/ws/interview/{sid}?ticket={ticket}") as socket:
         assert socket.receive_json()["type"] == "SessionConnected"
         socket.send_json({"type": "client_ready"})
