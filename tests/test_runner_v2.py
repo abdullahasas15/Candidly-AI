@@ -169,13 +169,26 @@ async def test_ghost_final_dropped_only_without_new_start_of_turn():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_question_delta_sink_respects_speculation_gate():
-    r = _runner()
-    r.websocket = None  # no websocket -> sink is a no-op; spec gating checked by flag
-    r.stream_question_to_ui = False
-    r._last_q_delta_sent = ""
-    # Directly exercise the throttle logic via the sender
-    await r._send_question_delta("How would")  # no websocket: safe no-op
+async def test_only_validated_question_reaches_playback(monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend.app.services.interview_v2.conductor import RequestDecision
+
+    runner = _runner()
+    runner.websocket = AsyncMock()
+    runner.state.decision_token = "current"
+    question = "What happens if both workers acquire the same resource?"
+    selector = AsyncMock(return_value=(
+        runner_mod.SelectorOutput(decision="FOLLOW_UP", follow_up_question=question), {}
+    ))
+    monkeypatch.setattr(runner_mod, "select_next_interview_action", selector)
+    await runner._call_decision_llm(RequestDecision(
+        token="current", skill="Python", question_text="How do you handle concurrency?",
+        answer_text="I use locks to protect the shared queue.", time_left_ms=180000,
+    ))
+    assert selector.await_count == 1
+    assert selector.call_args.kwargs.get("on_question_partial") is None
+    assert runner.last_raw_decision["question"] == question
+    runner.websocket.send_json.assert_not_awaited()
 
 
 def test_client_presence_timer_names_and_grace():
@@ -234,3 +247,16 @@ async def test_database_wait_does_not_block_next_event_and_writes_stay_ordered()
     release.set()
     await r.flush_transcript()
     assert writes == [("turn_1", "First.", 1), ("turn_1", "First. More.", 2)]
+
+
+@pytest.mark.asyncio
+async def test_aura_handshake_retries_before_first_audio(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.app.services.voice.aura_tts import AuraTTSClient
+
+    client = AuraTTSClient(key_pool=MagicMock())
+    socket = MagicMock()
+    connect = AsyncMock(side_effect=[TimeoutError(), socket])
+    monkeypatch.setattr(client, "_ensure_connected", connect)
+    assert await client.connect() is socket
+    assert connect.await_count == 2

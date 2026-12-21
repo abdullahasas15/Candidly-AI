@@ -171,7 +171,7 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
 
     flux = AsyncMock()
     flux.stream_events = events
-    speech = MagicMock(voice="test", speak=speak, close=AsyncMock(), cancel=AsyncMock())
+    speech = MagicMock(voice="test", speak=speak, connect=AsyncMock(), close=AsyncMock(), cancel=AsyncMock())
     monkeypatch.setattr(router, "FluxSTTClient", lambda **kwargs: flux)
     monkeypatch.setattr(router, "AuraTTSClient", lambda **kwargs: speech)
     with client.websocket_connect(f"/ws/interview/{sid}?ticket={ticket}") as socket:
@@ -197,4 +197,5 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
         socket.send_json({"type": "ping"})
         while socket.receive_json()["type"] != "pong":
             pass
+    speech.connect.assert_awaited_once()
     assert flux.send_audio.await_count == 1

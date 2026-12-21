@@ -248,14 +248,17 @@ async def ws_interview_endpoint(
 
         try:
             await flux_client.start()
-            if hasattr(flux_client, "wait_until_ready"):
+            # Flux connects in its background task while Aura prepares the greeting.
+            # Finish inside the browser's 15-second startup watchdog.
+            async with asyncio.timeout(12):
+                await aura_client.connect()
                 await flux_client.wait_until_ready(timeout=10.0)
         except Exception as e:
-            logger.error("Flux STT initialization failed for session %s: %s", session_id, e)
+            logger.error("Voice initialization failed for session %s: %s", session_id, e)
             await websocket.send_json({
                 "type": "SessionError",
                 "error": "STTInitializationFailed",
-                "detail": "Failed to initialize audio transcription service.",
+                "detail": "Voice connection failed. Retry the connection to begin.",
             })
             await websocket.close(code=4003)
             return

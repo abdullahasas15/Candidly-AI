@@ -79,7 +79,7 @@ class AuraTTSClient:
             current_key = await self.key_pool.get_current_key()
             headers = {"Authorization": f"Token {current_key}"}
             try:
-                logger.info("Connecting to Deepgram Aura-2 WS (%s..., voice=%s)", current_key[:8], self.voice)
+                logger.info("Connecting to Deepgram Aura-2 WS (voice=%s)", self.voice)
                 ws = await websockets.connect(
                     url,
                     additional_headers=headers,
@@ -111,6 +111,14 @@ class AuraTTSClient:
 
         raise RuntimeError("Failed to connect to Deepgram Aura-2 with available keys.")
 
+    async def connect(self) -> Any:
+        """Retry a transient handshake failure before any audio can be delivered."""
+        async with self._ws_lock:
+            try:
+                return await self._ensure_connected()
+            except (TimeoutError, ConnectionError):
+                return await self._ensure_connected()
+
     async def speak(self, text: str) -> AsyncIterator[bytes]:
         """Synthesize text to raw PCM16 24k audio chunks.
 
@@ -133,7 +141,7 @@ class AuraTTSClient:
                     if self._cancel_requested:
                         break
 
-                    ws = await self._ensure_connected()
+                    ws = await self.connect()
                     t_utterance_start = time.perf_counter()
 
                     try:
@@ -160,7 +168,7 @@ class AuraTTSClient:
                             msg = await asyncio.wait_for(ws.recv(), timeout=8.0)
                         except asyncio.TimeoutError:
                             logger.warning("Timeout waiting for Aura-2 audio chunk (attempt %d)", attempt + 1)
-                            self._ws = None
+                            await self.close()
                             stream_failed = True
                             break
                         except ConnectionClosed:
@@ -202,6 +210,10 @@ class AuraTTSClient:
                         break
                     logger.warning("Aura-2 produced no audio on attempt %d, retrying...", attempt + 1)
 
+            except asyncio.CancelledError:
+                # Unread PCM and the flush receipt belong to this utterance.
+                await self.close()
+                raise
             finally:
                 self._is_speaking = False
                 self.last_total_duration_ms = (time.perf_counter() - t_start) * 1000.0
@@ -229,9 +241,9 @@ class AuraTTSClient:
 
     async def close(self) -> None:
         """Close the WebSocket connection."""
-        if self._ws is not None:
+        ws, self._ws = self._ws, None
+        if ws is not None:
             try:
-                await self._ws.close()
+                await ws.close()
             except Exception:
                 pass
-            self._ws = None

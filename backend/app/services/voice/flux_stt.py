@@ -417,7 +417,7 @@ class FluxSTTClient:
             headers = {"Authorization": f"Token {current_key}"}
 
             try:
-                logger.info("Connecting to Deepgram Flux endpoint (%s...)", current_key[:8])
+                logger.info("Connecting to Deepgram Flux endpoint")
                 async with websockets.connect(
                     url,
                     additional_headers=headers,

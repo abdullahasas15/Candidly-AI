@@ -505,8 +505,10 @@ def _to_candidate_qa():
 
 def test_candidate_qa_defers_unknown_and_closes():
     state = _to_candidate_qa()
-    if state.phase != ConductorPhase.CANDIDATE_QA:
-        pytest.skip("QA not reached in helper flow")
+    assert state.phase == ConductorPhase.CANDIDATE_QA
+    for question in state.questions:
+        if question.kind == "anchor":
+            assert state.asked_questions_history.count(question.question_text) == 1
     state, _ = say_done(state, 30000)
     state, _ = step(state, TurnEnd(text="What is the salary for this role?", turn_id="t_qa1", now_ms=31000))
     state, effects = step(state, Tick(now_ms=31300))
@@ -517,8 +519,8 @@ def test_candidate_qa_defers_unknown_and_closes():
             DecisionReady(token=req.token, decision={"action": "candidate_qa", "question": "The salary is 100k.", "ack": ""}, now_ms=31400),
         )
     qa_speak = next((e for e in effects if isinstance(e, Speak)), None)
-    if qa_speak and "100k" in qa_speak.text:
-        pytest.skip("job facts allowed the answer; deferral path not exercised")
+    assert qa_speak and "100k" not in qa_speak.text
+    assert "hiring team" in qa_speak.text
     # Now close
     state, _ = say_done(state, 32000)
     state, _ = step(state, TurnEnd(text="No, that's all. Thank you.", turn_id="t_qa2", now_ms=33000))
@@ -622,3 +624,26 @@ def test_continued_answer_updates_same_logical_turn_after_pause():
     assert turn["answer"] == "I built a Redis cache to handle repeated requests. I used TTL for expiry."
     restored = ConductorState.from_dict(s.to_dict())
     assert restored.active_decision_snapshot.answer_hash == s.active_decision_snapshot.answer_hash
+
+
+def test_unrelated_negative_in_candidate_question_does_not_close_interview():
+    from backend.app.services.interview_v2.conductor import is_qa_done_phrase
+
+    assert not is_qa_done_phrase("Will I have no mentor during onboarding?")
+    assert is_qa_done_phrase("No, that's all. Thank you.")
+    assert is_qa_done_phrase("No. Thank you. Let's close the interview.")
+
+
+def test_rejected_followup_does_not_repeat_previous_question():
+    state = _to_python_anchor()
+    anchor = state.skill_questions["Python"]["anchor"]
+    state, effects = advance_to_skill_anchor(
+        state,
+        "I run network requests concurrently using an asynchronous client with a semaphore that limits the number of pending requests.",
+        6500,
+        {"action": "follow_up", "question": anchor.question_text, "transition": "Moving forward."},
+    )
+    spoken = _first_speak(effects).text
+    assert anchor.question_text not in spoken
+    assert "Moving forward" not in spoken
+    assert state.current_skill_index == 1

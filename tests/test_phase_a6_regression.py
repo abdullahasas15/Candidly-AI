@@ -133,7 +133,7 @@ def test_candidate_qa_supported_fact_answers_from_jd():
     state = _qa_state()
     state.committed_answer = "What database and messaging do you use?"
     st2, effects = validate_and_apply_decision(
-        state, {"action": "candidate_qa", "question": "We use PostgreSQL and Kafka.", "ack": ""}, now_ms=5000,
+        state, {"action": "candidate_qa", "question": "We use PostgreSQL and Kafka.", "source_facts": ["description_fact_001"], "ack": ""}, now_ms=5000,
     )
     speak = next(e for e in effects if isinstance(e, Speak))
     assert "PostgreSQL" in speak.text and "Kafka" in speak.text

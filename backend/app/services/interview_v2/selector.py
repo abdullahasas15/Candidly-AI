@@ -221,7 +221,7 @@ async def select_next_interview_action(
 ) -> Tuple[SelectorOutput, Dict[str, Any]]:
     """Execute live bounded-agentic selection with repair loop and safe fallback."""
     metrics: Dict[str, Any] = {
-        "model_name": os.getenv("INTERVIEW_DIRECTOR_MODEL", "apac.amazon.nova-pro-v1:0"),
+        "model_name": os.getenv("INTERVIEW_DIRECTOR_MODEL") or os.getenv("BEDROCK_MODEL_FAST") or "apac.amazon.nova-lite-v1:0",
         "provider": "bedrock",
         "repair_attempted": False,
         "fallback_used": False,

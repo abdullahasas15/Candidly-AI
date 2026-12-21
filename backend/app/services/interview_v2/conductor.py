@@ -1327,9 +1327,14 @@ def is_qa_done_phrase(text: str) -> bool:
     extended_phrases = set(QA_DONE_PHRASES).union({
         "covered everything", "covers everything", "all my questions",
         "no further questions", "nothing further", "no other questions",
-        "that covers it", "thats it", "that is it", "all set"
+        "that covers it", "thats it", "that is it", "all set", "close the interview"
     })
+    # A question such as "Will I have no mentorship?" is still a question.
+    if "?" in text and len(words) > 2:
+        return False
     for phrase in extended_phrases:
+        if phrase in {"no", "none", "nah", "nope"} and len(words) > 1:
+            continue
         if normalized == phrase or normalized.startswith(f"{phrase} ") or normalized.endswith(f" {phrase}") or f" {phrase} " in f" {normalized} ":
             return True
     return False
@@ -2638,7 +2643,8 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
 
         # Completeness check on the accumulated text
         completeness = classify_completeness(new_state.answer_buffer)
-        grace_ms = new_state.complete_grace_ms if completeness == Completeness.COMPLETE else new_state.incomplete_grace_ms
+        closing_reply = new_state.phase == ConductorPhase.CANDIDATE_QA and is_qa_done_phrase(new_state.answer_buffer)
+        grace_ms = new_state.complete_grace_ms if closing_reply or completeness == Completeness.COMPLETE else new_state.incomplete_grace_ms
 
         # Cancel any prior commit timer and schedule new one
         if "commit" in new_state.active_timers:
@@ -3293,7 +3299,9 @@ def validate_and_apply_decision(
     # 1. Candidate Q&A answer handling
     if state.phase == ConductorPhase.CANDIDATE_QA or action == "candidate_qa":
         if is_valid and question_text:
-            ans_text = question_text.strip()
+            ans_text, ack, _ = validate_qa_decision(
+                decision, extract_job_facts(state.job_record), state.committed_answer
+            )
             if not ans_text.endswith("?") and state.qa_rounds_used < 3 and not ans_text.startswith(APPROVED_QA_DEFERRAL) and "hiring team will follow up" not in ans_text:
                 ans_text = f"{ans_text} Anything else?"
         else:
@@ -3633,9 +3641,12 @@ def validate_and_apply_decision(
     elif is_valid and not ack:
         ack = ""
 
-    # 10. Fallback if invalid or null decision
+    # Discard rejected wording before choosing the next approved question.
     if not is_valid:
-        ack = "Understood."
+        question_text = ""
+        target_skill = ""
+        transition_prefix = ""
+        ack = ""
         if state.phase_before_commit == ConductorPhase.INTRO or state.phase == ConductorPhase.INTRO:
             action = "new_topic"
             # Background-family continuation first (projects walkthrough):
@@ -3710,25 +3721,9 @@ def validate_and_apply_decision(
                 question_text = best_probe.question_text
             has_plan = bool(state.current_slot_id or any(getattr(q, "stage", None) for q in state.questions))
             if has_plan and not chosen_q:
-                # In bounded plan mode, do NOT use generic canned question ("Could you share a concrete example...")
-                # If current question has followup probes, use the first available probe
-                probe_text = None
-                if curr_q and curr_q.followup_probes:
-                    for pb in curr_q.followup_probes:
-                        if pb not in state.asked_questions_history:
-                            probe_text = pb
-                            break
-                if (
-                    probe_text
-                    and followups_used < 2
-                    and time_left >= 60000
-                    and not looks_like_no_knowledge_answer(answer)
-                ):
-                    action = "follow_up"
-                    question_text = probe_text
-                elif not question_text:
-                    action = "new_topic"
-                    question_text = ""
+                # An invalid decision cannot justify a generic follow-up.
+                action = "new_topic"
+                question_text = ""
             elif (
                 not has_plan and count_words(answer) < 15
                 and not state.clarify_used_per_skill.get(curr_skill, False)
@@ -3745,6 +3740,18 @@ def validate_and_apply_decision(
 
     # 11. Execute Chosen Action
     next_q: Optional[PlanQuestion] = None
+
+    if action == "new_topic" and question_text:
+        # Checkpoints from older interviews include the spoken transition.
+        normalized = normalize_text_for_hash(question_text)
+        if normalized and any(
+            normalize_text_for_hash(prior) == normalized
+            or normalize_text_for_hash(prior).endswith(" " + normalized)
+            for prior in state.asked_questions_history
+        ):
+            question_text = ""
+            target_skill = ""
+            transition_prefix = ""
 
     if action == "off_topic" and state.off_topic_retries_per_question.get(state.current_question_index, 0) == 1:
         # Off-topic first retry: stay on same question and same skill!
@@ -3817,7 +3824,7 @@ def validate_and_apply_decision(
                     state.current_slot_id = getattr(anchor_q, "id", None) or getattr(anchor_q, "probe_id", None)
                     state.parent_slot_id = None
 
-            if not transition_prefix:
+            if not transition_prefix and not state.current_slot_id:
                 if state.phase_before_commit == ConductorPhase.INTRO:
                     transition_prefix = f"Let's begin with {next_skill}."
                 else:
@@ -3850,7 +3857,7 @@ def validate_and_apply_decision(
         else:
             state.phase = ConductorPhase.SKILL_FOLLOWUP
             state.followups_used_per_skill[curr_skill] = followups_used + 1
-        state.parent_slot_id = state.current_slot_id or (getattr(curr_q, "id", None) if curr_q else None)
+        state.parent_slot_id = state.parent_slot_id or state.current_slot_id or (getattr(curr_q, "id", None) if curr_q else None)
         state.current_slot_id = None
         state.topic_index = state.current_skill_index + 1 if 0 <= state.current_skill_index < len(state.skill_names) else 1
 
@@ -3883,6 +3890,9 @@ def validate_and_apply_decision(
                 state.current_question_index = dyn_idx
 
         question_text = next_q.question_text if next_q else (question_text or "Thank you. Let's move to the next topic.")
+
+    if re.fullmatch(r"moving forward[.,! ]*", transition_prefix, re.IGNORECASE):
+        transition_prefix = ""
 
     # 11b. De-duplicate transition and question, and strip question marks from transition
     if transition_prefix:
@@ -3924,7 +3934,7 @@ def validate_and_apply_decision(
 
     display_question = question_text
     full_recorded_q = f"{transition_prefix} {question_text}".strip() if transition_prefix else question_text
-    state.asked_questions_history.append(full_recorded_q)
+    state.asked_questions_history.append(question_text)
 
     # 13. Update Director Memory
     try:
