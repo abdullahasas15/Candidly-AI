@@ -82,6 +82,7 @@ from backend.app.services.interview_v2.conductor import (
     _get_current_question,
     get_next_plan_question,
     get_skill_time_left_ms,
+    STOPWORDS,
     is_ack_grounded,
     looks_like_no_knowledge_answer,
     step,
@@ -506,6 +507,24 @@ QUESTION_STARTER_WORDS: Set[str] = {
     "is", "are", "am", "was", "were", "do", "does", "did", "can", "could",
     "will", "would", "should", "shall", "may", "might", "have", "has",
 }
+
+
+def _overlaps_next_anchor(probe: str, anchor: str) -> bool:
+    """Catch a proposed walkthrough probe that preempts the first technical question."""
+    def terms(text: str) -> list[str]:
+        return [w for w in re.findall(r"\b\w{3,}\b", text.casefold())
+                if w not in STOPWORDS and w not in {"explain", "describe", "project", "tell", "share", "elaborate"}]
+
+    proposed, planned = terms(probe), terms(anchor)
+    if not proposed or not planned:
+        return False
+    common = set(proposed).intersection(planned)
+    if common == set(planned) or common == set(proposed):
+        return len(common) >= 2
+    # Require both a shared phrase and another content word, so a project
+    # name by itself never suppresses a different question about the work.
+    phrases = set(zip(proposed, proposed[1:]))
+    return len(common) >= 3 and bool(phrases.intersection(zip(planned, planned[1:])))
 
 
 def _project_matches_answer(dossier: Dict[str, Any], answer: str, question: str) -> bool:
@@ -2003,6 +2022,13 @@ class SessionRunner:
                         if held_qa_acks and selector_out.decision != "CANDIDATE_QA":
                             for payload in held_qa_acks:
                                 on_stream_ack(payload)
+
+                        if (selector_out.decision == "FOLLOW_UP" and current_slot and next_slot
+                                and current_slot.stage == "background" and next_slot.kind == "anchor"
+                                and _overlaps_next_anchor(selector_out.follow_up_question or "", next_slot.question_text)):
+                            # Ask the approved wording once and credit the answer
+                            # to the technical skill, not the introduction.
+                            selector_out = SelectorOutput(decision="ADVANCE", planned_question_id=next_slot.id)
 
                         if selector_out.decision == "ADVANCE":
                             target_slot = next_slot

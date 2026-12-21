@@ -296,3 +296,37 @@ def test_walkthrough_must_match_both_candidate_and_plan():
     assert matches(dossier, "I built Rocket Queue.", "How did RocketQueue handle failures?")
     assert not matches(dossier, "I built Rocket Queue.", "What did SearchCloud do?")
     assert not matches(dossier, "I worked with SQL workers.", "Which SQL workers did you use?")
+
+
+
+@pytest.mark.asyncio
+async def test_project_probe_that_preempts_sql_advances_to_the_actual_anchor(monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend.app.services.interview_v2.conductor import RequestDecision
+    from backend.app.services.interview_v2.context_hydrator import HydratedInterviewContext
+    from backend.app.services.interview_v2.plan_schema import build_plan_skeleton
+
+    runner = _runner()
+    runner.script_plan = build_plan_skeleton(HydratedInterviewContext(
+        application_id="a", job_id="j", candidate_full_name="Demo", candidate_first_name="Demo",
+        job_title="Backend Intern", interview_duration_mins=12, max_followup_depth=1,
+        resume_projects=[{"name": "RocketQueue", "technologies": ["SQL"]}],
+        skills=[{"id": "s1", "name": "SQL", "weight_percentage": 100}],
+    ))
+    project = next(s for s in runner.script_plan.slots if s.kind == "resume_probe")
+    anchor = next(s for s in runner.script_plan.slots if s.kind == "anchor")
+    anchor.question_text = "In RocketQueue, how did you ensure that database retries didn't cause duplicate writes?"
+    probe = "Can you elaborate on how you implemented the logic to prevent duplicate writes in RocketQueue?"
+    assert not runner_mod._overlaps_next_anchor("What part of RocketQueue did you own?", anchor.question_text)
+    monkeypatch.setattr(runner_mod, "select_next_interview_action", AsyncMock(return_value=(
+        runner_mod.SelectorOutput(decision="FOLLOW_UP", follow_up_question=probe), {}
+    )))
+    runner.state.decision_token = "current"
+    await runner._call_decision_llm(RequestDecision(
+        token="current", skill="Introduction", question_text=project.question_text, slot_id=project.id,
+        answer_text="My job was to prevent double charges on payment retries.", time_left_ms=180000,
+    ))
+    assert runner.last_raw_decision["action"] == "new_topic"
+    assert runner.last_raw_decision["planned_question_id"] == anchor.id
+    assert runner.last_raw_decision["question"] == anchor.question_text
+    assert runner.last_raw_decision["target_skill"] == "SQL"
