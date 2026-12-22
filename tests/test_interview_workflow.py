@@ -173,7 +173,9 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
     flux = AsyncMock()
     flux.stream_events = events
     speech = MagicMock(voice="test", speak=speak, connect=AsyncMock(), close=AsyncMock(), cancel=AsyncMock())
-    monkeypatch.setattr(router, "FluxSTTClient", lambda **kwargs: flux)
+    monkeypatch.delenv("EOT_TIMEOUT_MS", raising=False)
+    flux_factory = MagicMock(return_value=flux)
+    monkeypatch.setattr(router, "FluxSTTClient", flux_factory)
     monkeypatch.setattr(router, "AuraTTSClient", lambda **kwargs: speech)
     # A transient provider timeout must leave the session available to retry
     # with a new single-use ticket, without advancing the greeting.
@@ -212,3 +214,4 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
             pass
     speech.connect.assert_awaited_once()
     assert flux.send_audio.await_count == 1
+    assert flux_factory.call_args.kwargs["eot_timeout_ms"] == 2500

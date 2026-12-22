@@ -197,7 +197,7 @@ def test_split_answer_merge():
     state, _ = step(state, TurnEnd(text="We used PostgreSQL with connection pooling, and Redis for caching.", turn_id="t1b", now_ms=4000))
     state, effects = step(state, Tick(now_ms=4400))
     assert state.is_committed
-    assert "Redis" in state.committed_answer
+    assert state.committed_answer == "We used PostgreSQL with connection pooling, and Redis for caching."
 
 
 def test_incomplete_ending_extends_wait():

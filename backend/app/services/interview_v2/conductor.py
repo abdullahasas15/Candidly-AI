@@ -2636,8 +2636,12 @@ def step(state: ConductorState, event: ConductorEvent) -> Tuple[ConductorState, 
         if not new_state.is_committed and (not new_state.current_candidate_turn_id or new_state.current_candidate_turn_id == f"turn_{new_state.turn_counter}"):
             new_state.current_candidate_turn_id = f"turn_{new_state.turn_counter + 1}"
 
-        # Append verbatim text to buffer (no cleanup, no dedupe)
-        if not new_state.answer_buffer:
+        # A revised final can include the entire previous fragment. Keep the
+        # latest wording once, but append independent continuations verbatim.
+        previous = normalize_text_for_hash(new_state.answer_buffer)
+        cumulative = (len(previous.split()) >= 3
+                      and normalize_text_for_hash(event.text).startswith(previous + " "))
+        if not new_state.answer_buffer or cumulative:
             new_state.answer_buffer = event.text
         else:
             new_state.answer_buffer = f"{new_state.answer_buffer} {event.text}"

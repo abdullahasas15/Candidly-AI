@@ -238,6 +238,9 @@ async def ws_interview_endpoint(
             key_pool=key_pool,
             model="flux-general-en",
             keep_audio_clock=True,
+            # The conductor adds another 2.5s for unfinished sentences. Avoid
+            # stacking that grace period on top of the generic 6s STT timeout.
+            eot_timeout_ms=int(os.getenv("EOT_TIMEOUT_MS", "2500")),
             sample_rate=16000,
             encoding="linear16",
             keyterms=session_keyterms or None,
