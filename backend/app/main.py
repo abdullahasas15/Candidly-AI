@@ -826,7 +826,6 @@ async def create_job(
         max_followup_depth=payload.max_followup_depth,
         pacing_strictness=payload.pacing_strictness,
         interviewer_tone=payload.interviewer_tone,
-        integrity_policy_tier=payload.integrity_policy_tier,
         salary_range_min=payload.salary_range_min,
         salary_range_max=payload.salary_range_max,
         salary_currency=payload.salary_currency or "USD",
@@ -1698,7 +1697,6 @@ async def webrtc_session_offer(
     duration_mins = float(session.duration_planned_mins or getattr(job, "interview_duration_mins", 20) or 20)
     allow_grace = bool(getattr(job, "allow_grace_extension", True))
     pacing_strictness = getattr(job, "pacing_strictness", "Balanced") or "Balanced"
-    integrity_policy_tier = getattr(job, "integrity_policy_tier", "Moderate") or "Moderate"
 
     skill_time_allocations = {}
     if job and job.question_plans:
@@ -1737,7 +1735,6 @@ async def webrtc_session_offer(
             interviewer_brief=session.interviewer_brief or session.system_prompt_snapshot or "",
             job_public_fields=job_public_fields,
             application_id=session.application_id,
-            integrity_policy_tier=integrity_policy_tier,
             speech_speed=float(session.speech_speed or 1.0),
             captions_enabled=bool(session.captions_enabled if session.captions_enabled is not None else True),
             mode=interview_mode,
@@ -1977,7 +1974,7 @@ async def create_integrity_event(
     current_user: User = Depends(require_role("candidate")),
     db: AsyncSession = Depends(get_db),
 ):
-    """Record client-side proctoring / integrity signals scaled by job policy tier (Part F1, F2)."""
+    """Reject client integrity reports until monitoring is enabled for all interviews."""
     session = await owned_interview_session(session_id, current_user, db)
     if session.status in {"completed", "cancelled", "abandoned"}:
         raise HTTPException(status_code=409, detail="Interview session has ended")

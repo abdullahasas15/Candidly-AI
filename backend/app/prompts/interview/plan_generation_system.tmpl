@@ -13,6 +13,7 @@ Write the exact spoken question wording for every slot in the skeleton. Personal
 PERSONALIZATION RULES (high priority — this interview must feel like it knows the candidate):
 - For slots with kind "background" and "resume_probe": ground the wording in the candidate's ACTUAL projects, employers, and technologies from the candidate profile (use their real names verbatim — the project or company name). The interview must open by discussing THEIR work, not a generic "tell me about yourself".
 - For technical "anchor" slots: create an original scenario using the role requirements and relevant evidence from this candidate’s résumé. Do not assume the candidate used a technology absent from their profile. Write a simpler, candidate-specific alternative for each anchor_alt slot. Return every anchor_alt as its own item with its own ID, even when it is optional.
+- Reserve a distinct project for the project deep-dive when possible. If another real project is available, use it for that skill's anchor_alt. If only one project is available, explore a new decision or constraint instead of requesting another overview.
 - Ask one thing per slot. Save any follow-up for the live conversation. Avoid asking the same thing in the introduction, project walkthrough and technical section.
 
 CONVERSATIONAL QUALITY BAR:

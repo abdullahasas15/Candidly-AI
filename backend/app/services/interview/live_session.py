@@ -44,6 +44,7 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import AsyncSessionLocal
 from backend.app.models import (
+    INTERVIEW_INTEGRITY_POLICY,
     InterviewIntegrityEvent,
     InterviewQuestion,
     InterviewSession,
@@ -115,7 +116,6 @@ class InterviewCoordinatorProcessor(FrameProcessor):
         interviewer_brief: str = "",
         job_public_fields: Optional[Dict[str, Any]] = None,
         application_id: Optional[str] = None,
-        integrity_policy_tier: str = "Moderate",
         speech_speed: float = 1.0,
         captions_enabled: bool = True,
         enable_silence_monitor: bool = True,
@@ -131,7 +131,6 @@ class InterviewCoordinatorProcessor(FrameProcessor):
         self.max_followup_depth = max_followup_depth
         self.interviewer_brief = interviewer_brief or ""
         self.job_public_fields = job_public_fields or {"job_title": self.role_title}
-        self.integrity_policy_tier = integrity_policy_tier or "Moderate"
         self.speech_speed = speech_speed
         self.captions_enabled = captions_enabled
         self.enable_silence_monitor = enable_silence_monitor
@@ -623,13 +622,8 @@ class InterviewCoordinatorProcessor(FrameProcessor):
         details_json: Dict[str, Any],
         turn_id: Optional[str] = None,
     ) -> None:
-        """Persist an integrity event scaled by the job's integrity_policy_tier."""
-        tier = (self.integrity_policy_tier or "Moderate").lower()
-        base_high = {"prompt_injection", "multiple_faces", "paste"}
-        if event_type in base_high:
-            severity = "high" if tier != "relaxed" else "medium"
-        else:
-            severity = "medium" if tier == "strict" else "low"
+        """Use the same event classification across all roles and existing jobs."""
+        severity = "high" if event_type in {"prompt_injection", "multiple_faces", "paste"} else "low"
 
         try:
             async with AsyncSessionLocal() as db:
@@ -638,7 +632,7 @@ class InterviewCoordinatorProcessor(FrameProcessor):
                     application_id=self.application_id,
                     event_type=event_type,
                     severity=severity,
-                    policy_tier=self.integrity_policy_tier,
+                    policy_tier=INTERVIEW_INTEGRITY_POLICY,
                     details_json=details_json,
                     turn_id=turn_id,
                     created_at=datetime.now(timezone.utc).replace(tzinfo=None),
@@ -679,7 +673,7 @@ class InterviewCoordinatorProcessor(FrameProcessor):
             greeting_text = (
                 f"Hi {first_name}, I'm your AI interviewer for the {self.role_title} role. "
                 f"Our interview today is scheduled for {duration_mins} minutes. "
-                f"This session is monitored per our integrity policy and audio is transcribed in real time without audio recording stored. "
+                f"Your audio is transcribed in real time and your transcript is saved with your application. "
                 f"Today we will cover {agenda_str}, followed by time for any questions you have for us. "
                 f"Feel free to ask me to repeat any question or take a moment if you need one."
             )
@@ -2084,7 +2078,6 @@ class LiveInterviewRunner:
         interviewer_brief: str = "",
         job_public_fields: Optional[Dict[str, Any]] = None,
         application_id: Optional[str] = None,
-        integrity_policy_tier: str = "Moderate",
         speech_speed: float = 1.0,
         captions_enabled: bool = True,
         mode: Optional[str] = None,
@@ -2102,7 +2095,6 @@ class LiveInterviewRunner:
         self.skill_time_allocations_mins = skill_time_allocations_mins or {}
         self.interviewer_brief = interviewer_brief
         self.job_public_fields = job_public_fields or {"job_title": role_title}
-        self.integrity_policy_tier = integrity_policy_tier
         self.speech_speed = speech_speed
         self.captions_enabled = captions_enabled
         # R3.5: INTERVIEW_MODE=simple (default) uses the scripted coordinator;
@@ -2271,7 +2263,6 @@ class LiveInterviewRunner:
             skill_time_allocations_mins=self.skill_time_allocations_mins,
             interviewer_brief=self.interviewer_brief,
             job_public_fields=self.job_public_fields,
-            integrity_policy_tier=self.integrity_policy_tier,
             speech_speed=self.speech_speed,
             captions_enabled=self.captions_enabled,
         )
@@ -2417,7 +2408,6 @@ class LiveInterviewManager:
         interviewer_brief: str = "",
         job_public_fields: Optional[Dict[str, Any]] = None,
         application_id: Optional[str] = None,
-        integrity_policy_tier: str = "Moderate",
         speech_speed: float = 1.0,
         captions_enabled: bool = True,
         mode: Optional[str] = None,
@@ -2441,7 +2431,6 @@ class LiveInterviewManager:
                 skill_time_allocations_mins=skill_time_allocations_mins,
                 interviewer_brief=interviewer_brief,
                 job_public_fields=job_public_fields,
-                integrity_policy_tier=integrity_policy_tier,
                 speech_speed=speech_speed,
                 captions_enabled=captions_enabled,
                 mode=mode,
@@ -2465,7 +2454,6 @@ class LiveInterviewManager:
         interviewer_brief: str = "",
         job_public_fields: Optional[Dict[str, Any]] = None,
         application_id: Optional[str] = None,
-        integrity_policy_tier: str = "Moderate",
         speech_speed: float = 1.0,
         captions_enabled: bool = True,
         mode: Optional[str] = None,
@@ -2484,7 +2472,6 @@ class LiveInterviewManager:
             skill_time_allocations_mins=skill_time_allocations_mins,
             interviewer_brief=interviewer_brief,
             job_public_fields=job_public_fields,
-            integrity_policy_tier=integrity_policy_tier,
             speech_speed=speech_speed,
             captions_enabled=captions_enabled,
             mode=mode,

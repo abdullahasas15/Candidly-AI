@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import AudioDomeVisualizer from './AudioDomeVisualizer';
 import { initAudioPipeline } from './audioWorklet';
+import { captionTimeline, visibleWords } from './captionTimeline';
 
 /**
  * LiveInterviewRoom (Interview V2 Architecture)
@@ -90,6 +91,7 @@ export default function LiveInterviewRoom({
   const currentBotCaptionRef = useRef(currentBotCaption);
   const pendingCaptionRef = useRef('');
   const visibleWordCountRef = useRef(0);
+  const captionTimelineRef = useRef(null);
   const [streamedBotCaption, setStreamedBotCaption] = useState(currentBotCaption);
   const [isStreamingCaption, setIsStreamingCaption] = useState(false);
   const [previousBotCaption, setPreviousBotCaption] = useState(mockState?.previousBotCaption || '');
@@ -133,13 +135,13 @@ export default function LiveInterviewRoom({
 
   const revealPlayback = useCallback((sid, played = 0, total = 0) => {
     if (!sid || sid !== captionSpeechIdRef.current || sid === lastCompletedSpeechIdRef.current) return;
-    const words = currentBotCaptionRef.current.trim().split(/\s+/);
-    // With the full PCM length available, follow actual playout. While synthesis
-    // is streaming, estimate word boundaries from samples the browser rendered.
-    const count = total ? Math.ceil(words.length * played / total) : 1 + Math.floor(played / 9600);
-    visibleWordCountRef.current = Math.max(visibleWordCountRef.current, Math.min(words.length, count));
-    setStreamedBotCaption(words.slice(0, visibleWordCountRef.current).join(' '));
-    setIsStreamingCaption(visibleWordCountRef.current < words.length);
+    const timeline = captionTimelineRef.current;
+    if (!timeline) return;
+    const count = visibleWords(timeline, played, total);
+    if (count <= visibleWordCountRef.current) return;
+    visibleWordCountRef.current = count;
+    setStreamedBotCaption(timeline.words.slice(0, count).join(' '));
+    setIsStreamingCaption(count < timeline.words.length);
   }, []);
 
   const completePlaybackForSpeech = useCallback((speechId) => {
@@ -1038,6 +1040,9 @@ export default function LiveInterviewRoom({
               setLastCandidateAnswer('');
               setCandidateLiveTranscript('');
               const text = (msg.text || pendingCaptionRef.current).trim();
+              pendingCaptionRef.current = '';
+              captionTimelineRef.current = text ? captionTimeline(text) : null;
+              if (!text) captionSpeechIdRef.current = null;
               if (text) {
                 const previous = currentBotCaptionRef.current;
                 if (previous && previous !== text) {

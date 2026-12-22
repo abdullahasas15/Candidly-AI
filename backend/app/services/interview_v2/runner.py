@@ -48,6 +48,7 @@ from backend.app.prompts.loader import render_prompt
 from backend.app.services.llm_router import clean_json_markdown
 from backend.app.services.interview_v2.conductor import (
     APPROVED_QA_DEFERRAL,
+    is_qa_done_phrase,
     AckReady,
     BRIDGES,
     BotAudioStarted,
@@ -517,17 +518,51 @@ def _overlaps_next_anchor(probe: str, anchor: str) -> bool:
     return len(common) >= 3 and bool(phrases.intersection(zip(planned, planned[1:])))
 
 
-def _project_matches_answer(dossier: Dict[str, Any], answer: str, question: str) -> bool:
-    """Match résumé names even when the recognizer splits a compound word."""
-    def compact(text: str) -> str:
-        return re.sub(r"[^a-z0-9]", "", text.casefold())
+def _project_key(text: str) -> str:
+    # Titles often arrive as spoken paraphrases such as "AI-powered recruitment
+    # platform" for "AI Recruiter Platform", or as split compound words.
+    text = re.sub(r"\bpowered\b", "", text.casefold())
+    text = re.sub(r"\b(recruit|interview)(?:ers?|ment|ing)\b", r"\1", text)
+    return re.sub(r"[^a-z0-9]", "", text)
 
-    spoken, planned = compact(answer), compact(question)
-    for entry in dossier.get("notable_projects") or []:
-        name = compact(str(entry).split(" (", 1)[0].split(":", 1)[0])
+
+def _project_matches_answer(dossier: Dict[str, Any], answer: str, question: str) -> bool:
+    """Compare project names, excluding descriptions and technology lists."""
+    spoken, planned = _project_key(answer), _project_key(question)
+    titles = [re.split(r" \(|:| \| ", str(entry), maxsplit=1)[0]
+              for entry in dossier.get("notable_projects") or []]
+    # Restored sessions may have the candidate's plan but no hydrated dossier.
+    # A named project in a plan is also evidence, unlike a technology alone.
+    titles.extend(re.findall(
+        r"\b(?:the|about|through|in|on) ((?:[A-Z][\w.-]* ){0,4}[A-Z][\w.-]*) project\b", question,
+    ))
+    titles.extend(re.findall(r"\b([A-Z][\w.-]+(?: [A-Z][\w.-]+){0,3}) platform\b", question))
+    for title in titles:
+        name = _project_key(title)
         if len(name) >= 4 and name in spoken and name in planned:
             return True
     return False
+
+
+def _unasked_project_slot(plan: ScriptPlan, target: PlanSlot, history: List[str],
+                           dossier: Dict[str, Any]) -> PlanSlot:
+    """Keep the competency, using only a distinct, already generated project variant."""
+    if target.kind != "anchor" or not re.search(r"\b(projects?|experience)\b", target.skill_name or "", re.I):
+        return target
+
+    def covered(slot: PlanSlot) -> bool:
+        return any(_project_matches_answer(dossier, prior, slot.question_text) for prior in history)
+
+    if not covered(target):
+        return target
+    for variant in plan.slots:
+        if (variant.kind == "anchor_alt" and variant.source == "llm"
+                and variant.parent_question_id == target.id and variant.skill_id == target.skill_id
+                and variant.skill_name == target.skill_name
+                and _project_matches_answer(dossier, variant.question_text, variant.question_text)
+                and not covered(variant)):
+            return variant
+    return target
 
 
 def looks_like_candidate_question(text: str) -> bool:
@@ -1881,7 +1916,10 @@ class SessionRunner:
                             curr_idx = current_slot.index if current_slot else self.state.current_question_index
                             for s in ordered_slots:
                                 if s.index > curr_idx and normalize_text_for_hash(s.question_text) not in asked_texts:
-                                    next_slot = s
+                                    next_slot = _unasked_project_slot(
+                                        self.script_plan, s, self.state.asked_questions_history,
+                                        self.candidate_dossier,
+                                    )
                                     break
 
                         # Deterministic no-knowledge signal ("I don't know" style
@@ -2034,7 +2072,7 @@ class SessionRunner:
                                 asked_texts = {normalize_text_for_hash(q) for q in self.state.asked_questions_history}
                                 asked_skills = set()
                                 for s in self.script_plan.slots:
-                                    if s.kind == "anchor" and normalize_text_for_hash(s.question_text) in asked_texts:
+                                    if s.kind in ("anchor", "anchor_alt") and normalize_text_for_hash(s.question_text) in asked_texts:
                                         asked_skills.add(s.skill_name)
                                 if target_slot.skill_name in asked_skills:
                                     for s in self.script_plan.get_ordered_slots():
@@ -2051,6 +2089,11 @@ class SessionRunner:
                                             )
                                             break
                             if target_slot:
+                                if self.script_plan and target_slot is not next_slot:
+                                    target_slot = _unasked_project_slot(
+                                        self.script_plan, target_slot, self.state.asked_questions_history,
+                                        self.candidate_dossier,
+                                    )
                                 decision_dict = {
                                     "action": "new_topic",
                                     "question": target_slot.question_text,
@@ -2345,6 +2388,8 @@ class SessionRunner:
         self.current_metrics.speculation_outcome = None
 
         if self.state.phase == ConductorPhase.CANDIDATE_QA:
+            if is_qa_done_phrase(effect.source_text):
+                return
             curr_skill = "Candidate Q&A"
         elif self.state.phase == ConductorPhase.INTRO:
             curr_skill = "Introduction"
@@ -2588,6 +2633,21 @@ class SessionRunner:
                         )
                     )
                     db_question = row_q.scalar_one_or_none()
+                    if not db_question and self.script_plan and turn.get("question_kind") == "anchor_alt":
+                        # Only the primary slot is materialized. If the interview
+                        # opened this skill with its variant, retain the parent's
+                        # rubric and track the actual wording for recruiter review.
+                        variant = next((slot for slot in self.script_plan.slots
+                                        if slot.index == q_idx and slot.kind == "anchor_alt"), None)
+                        if variant and variant.parent_question_id:
+                            parent = await db.get(InterviewQuestion, variant.parent_question_id)
+                            if (parent and parent.session_id == self.session_id
+                                    and parent.question_state in ("queued", "pending")):
+                                db_question = parent
+                                db_question.question_text = variant.question_text
+                                db_question.personalization_context = {
+                                    **(parent.personalization_context or {}), "selected_variant": variant.id,
+                                }
                     if db_question:
                         db_question.question_state = "candidate_turn"
                         if turn.get("question_kind") in ("followup_dynamic", "director_question", "probe", "followup"):
@@ -2626,6 +2686,12 @@ class SessionRunner:
 
     async def _handle_emit_ui(self, effect: EmitUI) -> None:
         """Send UI status update frame over WebSocket."""
+        if effect.status == "uncommitted":
+            # A resumed answer invalidates the provisional commit. Keep tracking
+            # voiced frames so the extra speaking time isn't counted as latency.
+            self.current_metrics.commit_time = None
+            self.current_metrics.last_voiced_frame_time = 0.0
+            self.current_metrics.end_of_turn_time = None
         if self.websocket:
             try:
                 safe_payload = {

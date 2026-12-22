@@ -123,5 +123,11 @@ describe('LiveInterviewRoom Audio-Caption Synchronization', () => {
     expect(captionEl.textContent).toBe('Can');
     act(() => audio.onPlaybackProgress('speech_q_1', 36000, 48000));
     expect(captionEl.textContent).toContain('database indexing');
+    const caption = captionEl.textContent;
+    act(() => audio.onPlaybackProgress('speech_q_1', 36000, 96000));
+    act(() => audio.onPlaybackProgress('speech_greet_1', 96000, 96000));
+    expect(captionEl.textContent).toBe(caption);
+    act(() => audio.onPlaybackProgress('speech_q_1', 96000, 96000));
+    expect(captionEl.textContent).toBe('Can you explain how database indexing works under the hood?');
   });
 });

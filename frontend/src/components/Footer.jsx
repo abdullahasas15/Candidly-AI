@@ -20,7 +20,7 @@ export default function Footer({ onRequestDemo }) {
             </div>
 
             <p className="text-xs text-zinc-400 max-w-sm leading-relaxed">
-              An AI-led interview experience that evaluates candidates the way a great human interviewer would — fair, consistent, and evidence-backed — with continuous integrity verification built in.
+              Voice interviews tailored to each candidate’s experience and the skills required for the role.
             </p>
 
             <div className="flex items-center gap-2 text-xs text-teal-400 font-mono">

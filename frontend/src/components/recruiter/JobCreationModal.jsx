@@ -434,7 +434,6 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
     max_followup_depth: 1,
     pacing_strictness: 'Balanced',
     interviewer_tone: 'Direct, technical, tech-lead caliber; probes for architectural trade-offs; warm but concise.',
-    integrity_policy_tier: 'Moderate',
 
     // 5. Custom Screening Questions
     custom_questions: ROLE_DETAILS.sde.getScreeningQuestions('entry')
@@ -622,7 +621,6 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
       pacing_strictness: template.default_pacing || 'Balanced',
       allow_grace_extension: true,
       max_followup_depth: seniority === 'entry' ? 1 : 2,
-      integrity_policy_tier: 'Moderate',
 
       custom_questions: screening,
     }));
@@ -856,7 +854,6 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
         max_followup_depth: parseInt(formData.max_followup_depth, 10),
         pacing_strictness: formData.pacing_strictness,
         interviewer_tone: formData.interviewer_tone,
-        integrity_policy_tier: formData.integrity_policy_tier,
         salary_range_min: formData.salary_range_min ? parseFloat(formData.salary_range_min) : null,
         salary_range_max: formData.salary_range_max ? parseFloat(formData.salary_range_max) : null,
         salary_currency: formData.salary_currency || 'USD',
@@ -1780,21 +1777,6 @@ export default function JobCreationModal({ isOpen, onClose, onJobCreated }) {
                     <option>Relaxed (Allows candidate to elaborate freely)</option>
                     <option>Balanced (Gently keeps candidate on track)</option>
                     <option>Aggressive (Interjects if answers exceed 90s)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-zinc-300 mb-1">
-                    Integrity Policy Tier
-                  </label>
-                  <select
-                    value={formData.integrity_policy_tier}
-                    onChange={(e) => setFormData({ ...formData, integrity_policy_tier: e.target.value })}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#111113] text-white text-sm"
-                  >
-                    <option>Basic (Presence & tab tracking)</option>
-                    <option>Moderate (Multiple faces & gaze tracking)</option>
-                    <option>Strict (Full acoustic & unauthorized device detection)</option>
                   </select>
                 </div>
 

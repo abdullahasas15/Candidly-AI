@@ -231,7 +231,7 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
             </Badge>
           }
           title="Recruiter Intelligence Console"
-          subtitle="Calibrate technical rubrics, inspect evidence-backed candidate scorecards, and audit continuous interview integrity."
+          subtitle="Manage jobs, review applications, and read completed interview transcripts."
           actions={
             <div className="flex items-center gap-2.5">
               <button

@@ -140,8 +140,6 @@ export default function JobDetailModal({ job, isOpen, onClose, onJobUpdated }) {
                 <span>{job.interview_duration_mins} mins</span>
               </span>
               <span>•</span>
-              <span>Integrity: Tier {job.integrity_policy_tier}</span>
-              <span>•</span>
               <span className="text-teal-400 font-semibold">
                 {applicants.length} Total Applicants
               </span>

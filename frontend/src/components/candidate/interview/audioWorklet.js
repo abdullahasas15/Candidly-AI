@@ -259,9 +259,11 @@ export async function initAudioPipeline({
       }
     } else if (type === 'playback_ended' && onPlaybackEnded) {
       onPlaybackEnded(speechId);
-    } else if (type === 'bot_level' && onBotLevel) {
-      onBotLevel(level);
-      onPlaybackProgress?.(speechId, e.data.played, e.data.total);
+    } else if (type === 'bot_level') {
+      onBotLevel?.(level);
+      // Rendered samples are queued ahead of the audible signal, especially on Bluetooth.
+      const queued = Math.round(Math.max(0, audioCtx.outputLatency || 0) * 24000);
+      onPlaybackProgress?.(speechId, Math.max(0, e.data.played - queued), e.data.total);
     }
   };
 

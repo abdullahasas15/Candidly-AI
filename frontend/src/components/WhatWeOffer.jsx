@@ -41,14 +41,14 @@ export default function WhatWeOffer() {
     },
     {
       icon: ShieldCheck,
-      tag: 'Continuous Assurance',
-      title: 'Built-in integrity',
+      tag: 'Session preparation',
+      title: 'Interview readiness',
       description:
-        'Continuous, non-invasive session verification guarantees that candidates are working independently and authentically, protecting fair hiring outcomes.',
+        'Candidates can check their setup and review the transcription notice before entering the interview.',
       bullets: [
-        'Seamless presence & identity continuity checks',
-        'Focus and workspace engagement verification',
-        'Objective audit timeline without intrusive surveillance',
+        'Camera preview and microphone check',
+        'Speaker and speech recognition tests',
+        'Consent before live transcription',
       ],
     },
   ];

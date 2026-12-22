@@ -236,7 +236,6 @@ async def ws_interview_endpoint(
             logger.warning("Could not load session keyterms for %s: %s", session_id, kt_err)
         flux_client = FluxSTTClient(
             key_pool=key_pool,
-            model="flux-general-en",
             keep_audio_clock=True,
             # The conductor adds another 2.5s for unfinished sentences. Avoid
             # stacking that grace period on top of the generic 6s STT timeout.

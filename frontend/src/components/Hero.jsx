@@ -110,7 +110,7 @@ export default function Hero({ onRequestDemo, onExploreEvaluation }) {
                 {/* Integrity Status Pill */}
                 <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-teal-500/10 border border-teal-500/20 text-[11px] font-mono text-teal-300">
                   <Shield className="w-3 h-3 text-teal-400" />
-                  <span>Integrity: Optimal</span>
+                  <span>Session preview</span>
                 </div>
               </div>
 

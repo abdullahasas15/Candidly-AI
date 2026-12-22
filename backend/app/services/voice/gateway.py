@@ -158,14 +158,30 @@ def _resume_keyterms(application) -> List[str]:
     return terms
 
 
+def _plan_keyterms(runtime_state: Any) -> List[str]:
+    """Small, question-specific recognition hints. Never rewrite a candidate's answer."""
+    plan = runtime_state.get("script_plan") if isinstance(runtime_state, dict) else None
+    if not isinstance(plan, dict) or not isinstance(plan.get("slots"), list):
+        return []
+    text = " ".join(str(s.get("question_text") or "") for s in plan["slots"]
+                    if isinstance(s, dict) and s.get("kind") == "anchor").casefold()
+    hints = []
+    if re.search(r"\btop[ -]+(?:k|\d+)\b|\bk (?:largest|smallest|most frequent)\b", text):
+        hints.extend(["min heap", "hash map", "priority queue", "Big O"])
+    if "thread" in text and "process" in text:
+        hints.extend(["multithreading", "context switching"])
+    if "unit test" in text:
+        hints.extend(["mocking", "dependency injection"])
+    return hints[:6]
+
+
 async def get_session_keyterms(session_id: str) -> List[str]:
     """Retrieve keyterms for the session.
 
     Priority order (highest transcription impact first):
     1. Job competency names (the interview's scoring vocabulary)
     2. Blueprint section skill names
-    3. Candidate resume vocabulary (technologies, companies, projects) —
-       these are the words the candidate will actually say
+    3. Candidate project and employer names, planned question terms, then remaining technologies
     4. Acceptance keyterms ('exponential backoff', 'composite index', 'blue-green')
 
     Returns up to 20 unique keyterms (no weights).
@@ -206,9 +222,11 @@ async def get_session_keyterms(session_id: str) -> List[str]:
                     for section in session.blueprint.sections:
                         if section.skill_name:
                             add_term(section.skill_name)
-                if session.application:
-                    for term in _resume_keyterms(session.application):
-                        add_term(term)
+                # Keep space for names before prioritising planned vocabulary
+                # over the long tail of unrelated résumé technologies.
+                resume_terms = _resume_keyterms(session.application) if session.application else []
+                for term in resume_terms[:5] + _plan_keyterms(session.runtime_state) + resume_terms[5:]:
+                    add_term(term)
     except Exception as e:
         logger.warning("Could not fetch session keyterms from database for %s: %s", session_id, e)
 

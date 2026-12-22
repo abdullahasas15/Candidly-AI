@@ -1325,6 +1325,13 @@ def is_qa_done_phrase(text: str) -> bool:
     if not words or len(words) > 35:
         return False
     normalized = " ".join(words).lower()
+    # A short closing request can have a noisy lead-in or a fused "let's".
+    # Leave genuine questions like "How does a sprint wrap up?" alone.
+    if len(words) <= 9 and re.search(
+        r"(?:let['’]?s|let us|can we|could we|please) wrap (?:it |this )?up(?: thank you| thanks)?$",
+        normalized,
+    ):
+        return True
     extended_phrases = set(QA_DONE_PHRASES).union({
         "covered everything", "covers everything", "all my questions",
         "no further questions", "nothing further", "no other questions",
@@ -3862,6 +3869,14 @@ def validate_and_apply_decision(
         question_text = next_q.question_text if next_q else (question_text or "Thank you. Let's move to the next topic.")
 
     if re.fullmatch(r"moving forward[.,! ]*", transition_prefix, re.IGNORECASE):
+        transition_prefix = ""
+
+    # Generated anchors often already introduce the topic. Avoid two spoken
+    # transitions when the selector also supplied a bridge.
+    if action == "new_topic" and re.match(
+        r"^(?:(?:now|next|okay|alright)[, ]+)?(?:let['’]?s|let us|moving on|next up|turning to)\b",
+        question_text, re.I,
+    ) and re.search(r"\b(?:move|moving|shift|switch|dive|discuss|next|talk|turning|begin)\b", transition_prefix, re.I):
         transition_prefix = ""
 
     # 11b. De-duplicate transition and question, and strip question marks from transition

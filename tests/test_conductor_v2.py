@@ -690,3 +690,13 @@ def test_intro_followups_never_consume_or_skip_first_skill(timeout):
     assert s.current_skill_index == 0
     assert s.followups_used_per_skill["Python"] == 0
     assert "concurrency" in _first_speak(effects).text
+
+
+def test_qa_wrap_up_is_distinct_from_an_interview_question():
+    from backend.app.services.interview_v2.conductor import is_qa_done_phrase
+
+    assert is_qa_done_phrase("Thanks, let's wrap up.")
+    assert is_qa_done_phrase("Noel Tang dulets wrap up.")
+    assert is_qa_done_phrase("Can we wrap this up?")
+    assert not is_qa_done_phrase("How does the team wrap up a sprint?")
+    assert not is_qa_done_phrase("Before we wrap up, what is the tech stack?")

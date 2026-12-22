@@ -191,3 +191,17 @@ def test_keyterms_prioritize_project_names_over_long_skills_lists():
     })
     terms = _resume_keyterms(SimpleNamespace(resume=resume))[:20]
     assert {"RocketQueue", "Blue River", "PostgreSQL"} <= set(terms)
+
+
+def test_speech_vocabulary_matches_the_actual_question_plan():
+    from backend.app.services.voice.gateway import _plan_keyterms
+
+    assert not _plan_keyterms({})
+    assert not _plan_keyterms({"script_plan": {"slots": [{"kind": "anchor", "question_text": "Why sales?"}]}})
+    terms = _plan_keyterms({"script_plan": {"slots": [
+        {"kind": "anchor", "question_text": "How would you find the top K frequent words?"},
+        {"kind": "anchor", "question_text": "Compare processes and threads."},
+        {"kind": "anchor_alt", "question_text": "How do you unit test a service?"},
+    ]}})
+    assert "min heap" in terms and "hash map" in terms
+    assert "context switching" in terms and "mocking" not in terms

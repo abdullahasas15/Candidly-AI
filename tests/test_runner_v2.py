@@ -330,3 +330,59 @@ async def test_project_probe_that_preempts_sql_advances_to_the_actual_anchor(mon
     assert runner.last_raw_decision["planned_question_id"] == anchor.id
     assert runner.last_raw_decision["question"] == anchor.question_text
     assert runner.last_raw_decision["target_skill"] == "SQL"
+
+
+@pytest.mark.asyncio
+async def test_project_walkthrough_uses_a_distinct_generated_variant_after_intro(monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend.app.services.interview_v2.conductor import RequestDecision
+    from backend.app.services.interview_v2.plan_schema import PlanSlot, ScriptPlan
+
+    runner = _runner()
+    prior = PlanSlot(index=1, stage="technical", kind="anchor", skill_name="OS",
+                     question_text="What is a process?", follow_up_depth_allowed=1)
+    project = PlanSlot(index=2, stage="technical", kind="anchor", source="llm",
+                       skill_id="project", skill_name="Project & Experience Deep-Dive",
+                       question_text="Walk me through the AI Recruiter Platform project.")
+    variant = PlanSlot(index=3, stage="technical", kind="anchor_alt", source="llm",
+                       skill_id=project.skill_id, skill_name=project.skill_name,
+                       parent_question_id=project.id, question_text="How did LiveSports.com handle updates?")
+    plan = ScriptPlan(plan_id="plan", application_id="a", job_id="j", input_hash="hash",
+                      slots=[prior, project, variant])
+    runner.script_plan = plan
+    runner.candidate_dossier = {"notable_projects": ["AI Recruiter Platform (Python)", "LiveSports.com"]}
+    runner.state.asked_questions_history = [
+        "Can you elaborate on the AI-powered recruitment platform you mentioned?",
+        "What did you build for the payments project?", "How did you handle ties?", prior.question_text,
+    ]
+    runner.state.decision_token = "current"
+    selector = AsyncMock()
+    monkeypatch.setattr(runner_mod, "select_next_interview_action", selector)
+    await runner._call_decision_llm(RequestDecision(
+        token="current", skill="OS", question_text=prior.question_text, slot_id=prior.id,
+        followups_used=1, answer_text="Processes each have their own address space.", time_left_ms=180000,
+    ))
+    selector.assert_not_awaited()
+    assert runner.last_raw_decision["planned_question_id"] == variant.id
+    assert runner.last_raw_decision["question"] == variant.question_text
+    assert runner.last_raw_decision["target_skill"] == project.skill_name
+
+    choose = runner_mod._unasked_project_slot
+    history = runner.state.asked_questions_history
+    assert choose(plan, project, [], runner.candidate_dossier) == project
+    assert choose(plan, project, history + [variant.question_text], runner.candidate_dossier) == project
+    variant.source = "template"
+    assert choose(plan, project, history, runner.candidate_dossier) == project
+
+
+@pytest.mark.asyncio
+async def test_resuming_after_provisional_commit_restarts_voice_latency_measurement():
+    from backend.app.services.interview_v2.conductor import EmitUI
+
+    runner = _runner()
+    runner.current_metrics.commit_time = 1.0
+    runner.current_metrics.last_voiced_frame_time = 0.8
+    await runner._handle_emit_ui(EmitUI(status="uncommitted"))
+    assert runner.current_metrics.commit_time is None
+    await runner.on_mic_audio(b"\x00\x08" * 160)
+    assert runner.current_metrics.last_voiced_frame_time > 0

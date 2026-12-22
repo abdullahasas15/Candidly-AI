@@ -5,21 +5,18 @@ export default function ProctoringIntegrity() {
   const integrityPillars = [
     {
       icon: UserCheck,
-      title: 'Continuous Identity Continuity',
-      description:
-        'Ensures the participant on camera remains consistent and verified from start to finish without interrupting the natural conversation flow.',
+      title: 'One policy for every role',
+      description: 'Every interview follows the same setup process. Recruiters cannot change monitoring levels for individual jobs.',
     },
     {
       icon: Eye,
-      title: 'Attentive Focus Assurance',
-      description:
-        'Verifies active engagement with the interview dialogue, ensuring candidates have the space to concentrate and present their genuine capabilities.',
+      title: 'Camera preview',
+      description: 'Check your framing before you start. Automated camera analysis is currently off.',
     },
     {
       icon: Volume2,
-      title: 'Acoustic Environment Clarity',
-      description:
-        'Confirms a clean, isolated audio environment so that every spoken insight is captured clearly without disruptive ambient interference.',
+      title: 'Live transcription',
+      description: 'Your microphone audio is processed for transcription. Your transcript is saved with your application.',
     },
   ];
 
@@ -37,11 +34,11 @@ export default function ProctoringIntegrity() {
             </div>
 
             <h2 className="font-display text-4xl sm:text-5xl font-normal text-white tracking-tight leading-tight">
-              Fairness protected for every candidate.
+              What happens in the interview room?
             </h2>
 
             <p className="text-base sm:text-lg text-zinc-300 leading-relaxed">
-              True meritocracy requires trust. Our continuous verification runs calmly in the background, safeguarding honest candidates by ensuring that every submitted interview represents authentic, independent work.
+              Before you enter the room, check your devices and review how your interview will be transcribed.
             </p>
 
             <div className="space-y-3 pt-2">
@@ -81,26 +78,16 @@ export default function ProctoringIntegrity() {
                   </div>
                   <div>
                     <div className="text-xs font-semibold text-white">
-                      Integrity Audit Overview
+                      Interview setup
                     </div>
                     <div className="text-[11px] font-mono text-zinc-500">
-                      Standard Session Protocol
+                      For every role
                     </div>
                   </div>
                 </div>
                 <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 text-xs font-mono border border-emerald-500/20">
-                  Verified · Optimal
+                  Preview
                 </span>
-              </div>
-
-              {/* Integrity Score Radial/Gauge representation */}
-              <div className="text-center py-4 bg-[#111113] rounded-xl border border-white/[0.06]">
-                <div className="font-display text-4xl font-normal text-white">
-                  98 <span className="text-sm font-mono text-zinc-500">/ 100</span>
-                </div>
-                <div className="text-[11px] font-mono uppercase tracking-wider text-emerald-400 mt-1">
-                  Confidence Score: High
-                </div>
               </div>
 
               {/* Verification Checklist */}
@@ -108,25 +95,25 @@ export default function ProctoringIntegrity() {
                 <div className="flex items-center justify-between text-zinc-300 p-2 rounded-lg bg-black/40 border border-white/[0.04]">
                   <span className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span>Single Face In-Frame</span>
+                    <span>Camera</span>
                   </span>
-                  <span className="text-[11px] font-mono text-zinc-500">Continuous</span>
+                  <span className="text-[11px] font-mono text-zinc-500">Local preview</span>
                 </div>
 
                 <div className="flex items-center justify-between text-zinc-300 p-2 rounded-lg bg-black/40 border border-white/[0.04]">
                   <span className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span>Focus Continuity</span>
+                    <span>Microphone</span>
                   </span>
-                  <span className="text-[11px] font-mono text-zinc-500">No Tab Deviations</span>
+                  <span className="text-[11px] font-mono text-zinc-500">Speech check</span>
                 </div>
 
                 <div className="flex items-center justify-between text-zinc-300 p-2 rounded-lg bg-black/40 border border-white/[0.04]">
                   <span className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span>Acoustic Isolation</span>
+                    <span>Transcript</span>
                   </span>
-                  <span className="text-[11px] font-mono text-zinc-500">Clean Audio Feed</span>
+                  <span className="text-[11px] font-mono text-zinc-500">Consent required</span>
                 </div>
               </div>
 

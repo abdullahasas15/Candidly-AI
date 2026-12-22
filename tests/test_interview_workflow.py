@@ -60,13 +60,16 @@ async def test_recruiter_and_student_interview_workflow(monkeypatch):
     template = response.json()
     job = client.post("/api/jobs", headers=recruiter, json={
         "job_title": "Backend intern", "department": "Engineering",
+        "integrity_policy_tier": "Strict",  # legacy clients cannot override the policy
         "role_key": template["role_key"], "role_template_id": template["role_template_id"],
         "role_template_version": template["role_template_version"], "skills": template["skills"],
     })
     assert job.status_code == 201, job.text
+    assert "integrity_policy_tier" not in job.json()
     job_id = job.json()["id"]
     async with AsyncSessionLocal() as db:
         from backend.app.services.blueprint.persistence import ensure_job_blueprint, get_job_blueprint
+        assert (await db.get(JobPosting, job_id)).integrity_policy_tier == "standard"
         await ensure_job_blueprint(db, job_id)
         blueprint = await get_job_blueprint(db, job_id)
         assert blueprint.status == "approved"

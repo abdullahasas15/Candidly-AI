@@ -5,6 +5,10 @@ from sqlalchemy import Column, String, Integer, Float, Boolean, Text, DateTime, 
 from sqlalchemy.orm import relationship
 from backend.app.database import Base
 
+# Retain historical policy columns for compatibility. Jobs cannot override the platform policy.
+INTERVIEW_INTEGRITY_POLICY = "standard"
+
+
 class DemoRequest(Base):
     __tablename__ = "demo_requests"
 
@@ -75,7 +79,7 @@ class JobPosting(Base):
     max_followup_depth = Column(Integer, default=1) # 1 or 2
     pacing_strictness = Column(String(255), default="Balanced") # Relaxed, Balanced, Aggressive
     interviewer_tone = Column(Text, default="Direct, technical, tech-lead caliber; probes for architectural trade-offs; warm but concise.")
-    integrity_policy_tier = Column(String(255), default="Moderate") # Basic, Moderate, Strict
+    integrity_policy_tier = Column(String(255), default=INTERVIEW_INTEGRITY_POLICY)
 
     # 5. Compensation & Location Budget
     salary_range_min = Column(Float, nullable=True)
@@ -595,7 +599,7 @@ class InterviewIntegrityEvent(Base):
     application_id = Column(String(36), ForeignKey("job_applications.id", ondelete="CASCADE"), nullable=True, index=True)
     event_type = Column(String(50), nullable=False)
     severity = Column(String(20), nullable=False, default="low")
-    policy_tier = Column(String(30), nullable=False, default="Moderate")
+    policy_tier = Column(String(30), nullable=False, default=INTERVIEW_INTEGRITY_POLICY)
     details_json = Column(JSON, default=dict)
     turn_id = Column(String(36), ForeignKey("interview_transcript_turns.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)

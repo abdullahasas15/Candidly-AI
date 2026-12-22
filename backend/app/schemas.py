@@ -147,7 +147,6 @@ class JobCreate(BaseModel):
     max_followup_depth: int = 1
     pacing_strictness: str = "Balanced"
     interviewer_tone: str = "Direct, technical, tech-lead caliber; probes for architectural trade-offs; warm but concise."
-    integrity_policy_tier: str = "Moderate"
 
     # Compensation & Location Budget
     salary_range_min: Optional[float] = None
@@ -197,7 +196,6 @@ class JobResponse(BaseModel):
     max_followup_depth: Optional[int] = None
     pacing_strictness: Optional[str] = None
     interviewer_tone: Optional[str] = None
-    integrity_policy_tier: Optional[str] = None
     salary_range_min: Optional[float] = None
     salary_range_max: Optional[float] = None
     salary_currency: Optional[str] = "USD"
