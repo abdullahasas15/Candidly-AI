@@ -170,6 +170,7 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
         yield pcm
 
     monkeypatch.setattr(router, "warm_bedrock_transport", AsyncMock())
+    monkeypatch.setattr(router, "warmup_bridge_cache", AsyncMock())
     flux = AsyncMock()
     flux.stream_events = events
     speech = MagicMock(voice="test", speak=speak, connect=AsyncMock(), close=AsyncMock(), cancel=AsyncMock())
@@ -184,6 +185,8 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
         failure = socket.receive_json()
         assert failure["type"] == "SessionError" and failure["retryable"]
         assert socket.receive()["code"] == 1012
+    router.warmup_bridge_cache.assert_not_called()
+    router.warm_bedrock_transport.assert_not_called()
     flux.stop.assert_awaited_once()
     speech.close.assert_awaited_once()
     speech.connect.assert_awaited_once()
@@ -213,5 +216,7 @@ def test_practice_room_streams_greeting_and_drains_playback(monkeypatch):
         while socket.receive_json()["type"] != "pong":
             pass
     speech.connect.assert_awaited_once()
+    router.warmup_bridge_cache.assert_awaited_once()
+    router.warm_bedrock_transport.assert_awaited_once()
     assert flux.send_audio.await_count == 1
     assert flux_factory.call_args.kwargs["eot_timeout_ms"] == 2500

@@ -35,15 +35,15 @@ router = APIRouter(tags=["interview_v2"])
 ACTIVE_RUNNERS: Dict[str, SessionRunner] = {}
 
 
-@router.on_event("startup")
-async def _on_startup() -> None:
-    """Pre-synthesize the 8 bridge clips into memory at startup and verify director model."""
-    try:
-        from backend.app.services.interview_v2.director import verify_director_model
-        verify_director_model()
-    except Exception as e:
-        logger.warning("Director model verification failed at startup: %s", e)
-    asyncio.create_task(warmup_bridge_cache())
+# Account and dashboard requests must never start an AI provider connection.
+# Share the optional speech cache across rooms in the same worker.
+_bridge_warmup: Optional[asyncio.Task[None]] = None
+
+
+def _prepare_voice_cache() -> None:
+    global _bridge_warmup
+    if _bridge_warmup is None or _bridge_warmup.done():
+        _bridge_warmup = asyncio.create_task(warmup_bridge_cache())
 
 
 @router.websocket("/ws/interview/{session_id}")
@@ -336,6 +336,7 @@ async def ws_interview_endpoint(
             "session_id": session_id,
         })
 
+        _prepare_voice_cache()
         warm_task = asyncio.create_task(warm_bedrock_transport())
         flux_task = asyncio.create_task(_forward_flux_loop())
         # Client presence gate: silence-ladder / commit-grace timers hold while

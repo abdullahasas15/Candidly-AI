@@ -4,6 +4,7 @@ import {
   AlertCircle, Eye, EyeOff, Loader2
 } from 'lucide-react';
 import Logo from '../Logo';
+import { requestJson } from '../../utils/api';
 
 export default function AuthModal({
   isOpen,
@@ -46,17 +47,15 @@ export default function AuthModal({
   };
 
   const handleAuthComplete = (authResponse) => {
-    const token = authResponse.access_token;
-    const baseUser = authResponse.user || authResponse;
-    const userWithToken = token ? { ...baseUser, access_token: token } : baseUser;
-    if (token) {
-      localStorage.removeItem('candidly-auth-token-candidate');
-      localStorage.removeItem('candidly-auth-token-recruiter');
-      localStorage.setItem('candidly-auth-token', token);
-      if (userWithToken?.role) {
-        localStorage.setItem(`candidly-auth-token-${userWithToken.role}`, token);
-      }
+    if (!authResponse?.access_token || !authResponse.user?.id || authResponse.user.role !== role) {
+      throw new Error('The server did not return a valid session. Please try again.');
     }
+    const token = authResponse.access_token;
+    const userWithToken = { ...authResponse.user, access_token: token };
+    localStorage.removeItem('candidly-auth-token-candidate');
+    localStorage.removeItem('candidly-auth-token-recruiter');
+    localStorage.setItem('candidly-auth-token', token);
+    localStorage.setItem(`candidly-auth-token-${role}`, token);
     localStorage.setItem('candidly-auth-user', JSON.stringify(userWithToken));
     onSuccess(userWithToken);
   };
@@ -68,7 +67,7 @@ export default function AuthModal({
 
     try {
       if (mode === 'signin') {
-        const res = await fetch('/api/auth/login', {
+        const data = await requestJson('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -76,11 +75,7 @@ export default function AuthModal({
             password,
             role
           })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || 'Sign in failed. Please check your credentials.');
-        }
+        }, 'Sign in failed. Please check your credentials.');
         handleAuthComplete(data);
       } else {
         // Sign Up Validation
@@ -103,15 +98,11 @@ export default function AuthModal({
           headline: role === 'candidate' ? headline.trim() : null
         };
 
-        const res = await fetch('/api/auth/signup', {
+        const data = await requestJson('/api/auth/signup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || 'Registration failed. Please check your details and try again.');
-        }
+        }, 'Registration failed. Please check your details and try again.');
         handleAuthComplete(data);
       }
     } catch (err) {

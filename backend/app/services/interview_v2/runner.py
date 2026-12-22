@@ -177,9 +177,8 @@ def verify_gemini_live_model() -> bool:
 
 
 async def warmup_bridge_cache(aura_client: Optional[AuraTTSClient] = None) -> None:
-    """Pre-synthesize all 8 bridge clips at startup and store in memory for 0ms playback."""
+    """Cache short speech clips when a room opens, outside the greeting path."""
     global BRIDGE_AUDIO_CACHE
-    await asyncio.to_thread(verify_gemini_live_model)
     client = aura_client or AuraTTSClient(sample_rate=24000)
 
     for phrase in BRIDGE_PHRASES:

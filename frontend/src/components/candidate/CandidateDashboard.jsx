@@ -10,6 +10,7 @@ import { Card, Badge, Stat, EmptyState, PageHeader } from '../ui';
 import CandidateJobListing from './CandidateJobListing';
 import ApplicationWizard from './ApplicationWizard';
 import PreFlightCheckModal from './interview/PreFlightCheckModal';
+import { requestJson } from '../../utils/api';
 import { getCandidateToken as getAuthCandidateToken } from '../../utils/auth';
 
 const LiveInterviewRoom = React.lazy(() => import('./interview/LiveInterviewRoom'));
@@ -73,11 +74,9 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
       const token = getCandidateToken();
       const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
       const url = '/api/candidate/applications';
-      const res = await fetch(url, { headers });
-      if (!res.ok) {
-        throw new Error('Failed to load candidate applications');
-      }
-      const data = await res.json();
+      const data = await requestJson(url, { headers }, 'Could not load your applications.');
+      if (!Array.isArray(data)) throw new Error('The server returned an invalid applications list.');
+      setError(null);
       setApplications(data);
       if (data.length === 0) {
         setActivePortalTab('browse');
@@ -560,6 +559,7 @@ export default function CandidateDashboard({ authUser, onBackToLanding, onSignOu
             {error && (
               <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
                 {error}
+                <button type="button" className="ml-3 underline" onClick={() => fetchApplications()}>Retry</button>
               </div>
             )}
 

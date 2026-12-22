@@ -21,6 +21,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import Header from '../Header';
+import { requestJson } from '../../utils/api';
 import JobCreationModal from './JobCreationModal';
 import JobDetailModal from './JobDetailModal';
 import { PageHeader, Card, Stat, Badge, EmptyState } from '../ui';
@@ -48,12 +49,10 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
     localStorage.getItem('candidly-auth-token');
 
   const checkAiHealth = async () => {
+    setAiHealth({ status: 'checking' });
     try {
-      const res = await fetch('/api/health/ai');
-      if (res.ok) {
-        const data = await res.json();
-        setAiHealth(data);
-      }
+      const data = await requestJson('/api/health/ai', {}, 'Could not verify AI providers.');
+      setAiHealth(data);
     } catch (err) {
       setAiHealth({ status: 'unavailable', error: err.message });
     }
@@ -66,11 +65,8 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
     try {
       const token = getRecruiterToken();
       const headers = token ? { Authorization: `Bearer ${token}` } : {};
-      const res = await fetch('/api/jobs', { headers });
-      if (!res.ok) {
-        throw new Error('Failed to load jobs from database');
-      }
-      const data = await res.json();
+      const data = await requestJson('/api/jobs', { headers }, 'Could not load your jobs.');
+      if (!Array.isArray(data)) throw new Error('The server returned an invalid jobs list.');
       setJobs(data);
       // Jobs still waiting on background blueprint generation (e.g. the page
       // was refreshed mid-generation) keep their cards updated until live.
@@ -88,7 +84,6 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
 
   useEffect(() => {
     fetchJobs();
-    checkAiHealth();
   }, []);
 
   const handleDeleteJob = async (jobId, e) => {
@@ -212,7 +207,7 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
               <span>
-                <strong>AI Provider Notice:</strong> Live AI generation service is verifying key status ({aiHealth.error || 'network latency'}).
+                {aiHealth.error || 'AI providers are unavailable. You can still manage jobs.'}
               </span>
             </div>
             <button
@@ -232,13 +227,21 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
         <PageHeader
           badge={
             <Badge variant="teal" dot>
-              Connected to PostgreSQL · Live Roles
+              {loading ? 'Loading roles' : error ? 'Roles unavailable' : 'Live roles'}
             </Badge>
           }
           title="Recruiter Intelligence Console"
           subtitle="Calibrate technical rubrics, inspect evidence-backed candidate scorecards, and audit continuous interview integrity."
           actions={
             <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={checkAiHealth}
+                disabled={aiHealth?.status === 'checking'}
+                className="px-3 py-2 rounded-xl border border-white/10 hover:bg-white/5 text-xs font-semibold text-zinc-300"
+              >
+                {aiHealth?.status === 'checking' ? 'Checking AI…' : aiHealth?.status === 'ok' ? 'AI available' : 'Check AI'}
+              </button>
               <button
                 type="button"
                 onClick={fetchJobs}
@@ -357,7 +360,7 @@ export default function RecruiterDashboard({ onBackToLanding, authUser, onSignOu
         ) : error ? (
           <div className="p-6 rounded-2xl bg-rose-950/20 border border-rose-900/40 text-center space-y-3">
             <AlertCircle className="w-8 h-8 text-rose-400 mx-auto" />
-            <h3 className="text-sm font-bold text-rose-200">Database Connection Error</h3>
+            <h3 className="text-sm font-bold text-rose-200">Unable to load jobs</h3>
             <p className="text-xs text-rose-400">{error}</p>
             <button
               onClick={fetchJobs}
