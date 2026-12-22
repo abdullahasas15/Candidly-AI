@@ -226,3 +226,28 @@ def test_review_false_positives_are_dropped_but_real_violations_survive():
     cleaned_true = _sanitize_llm_review_issues(review_with_true_positive, sections, job_skills)
     assert len(cleaned_true.issues) == 1
     assert cleaned_true.is_approved is False
+
+
+def test_section_repair_and_cache_keep_actual_bedrock_model(monkeypatch):
+    from unittest.mock import Mock
+    from backend.app.services import llm_router as router
+    from backend.app.services.blueprint import generator
+
+    breaker = router.GeminiCircuitBreaker(failure_threshold=1)
+    breaker.record_failure("503")
+    monkeypatch.setattr(router, "GEMINI_CIRCUIT_BREAKER", breaker)
+    monkeypatch.setattr(router, "get_bedrock_bearer_token", lambda: "synthetic")
+    monkeypatch.setattr(router, "get_backup_api_key", lambda: None)
+    post = Mock(side_effect=[
+        ("{}", "primary", None),
+        (json.dumps(_compact_provider_payload()), "nova:0", None),
+    ])
+    monkeypatch.setattr(router, "_post_bedrock_converse_sync", post)
+    monkeypatch.setattr(generator, "_SECTION_CACHE", {})
+    monkeypatch.setattr(generator, "validate_skill_section", lambda **kwargs: [])
+    args = ("Engineer", "Entry", {"skill_name": "Core CS Fundamentals"}, 1)
+    section = generator._generate_single_skill_sync(*args)
+    cached = generator._generate_single_skill_sync(*args)
+    assert cached["cached"] and cached["model_used"] == section["model_used"] == "bedrock:nova:0"
+    assert post.call_count == 2
+    assert breaker.state == "OPEN"

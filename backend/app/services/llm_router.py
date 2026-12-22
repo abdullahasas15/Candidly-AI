@@ -1,29 +1,21 @@
-"""Unified Multi-Provider LLM Router for Candidly AI with Circuit Breaker and Candidate Data Protection.
+"""Route inference through Amazon Bedrock and its configured model chain.
 
-Provides resilient high-availability routing across:
-1. Amazon Bedrock (AWS_BEARER_TOKEN_BEDROCK / apac.amazon.nova-lite-v1:0 / ap-southeast-2) - Primary Fast Provider
-2. Google Gemini (GEMINI_API_KEY1 -> GEMINI_API_KEY2 -> GEMINI_API_KEY3) - Secondary Provider with 3-Key Rotation
-3. OpenRouter (openrouter / OPENROUTER_API_KEY) - Tertiary Backup Provider
-4. NVIDIA NIM (NVIDIA / NVIDIA_API_KEY) - Quaternary Backup Provider
-
-Failover Rules:
-- Primary uses Amazon Bedrock. Fast, stable latency with Nova Lite.
-- If Bedrock is unavailable or fails, immediately fail over to Google Gemini starting on Key 1.
-- If Key 1 fails on rate limits (429/RESOURCE_EXHAUSTED) or transient error: rotate to Key 2, then Key 3.
-- If all Gemini keys fail: route automatically to OpenRouter / NVIDIA.
-- Invalid or expired keys (401/403) log errors and rotate to next provider.
-- Full stream parsing supports Ack-First Streaming: detecting and emitting the "ack" token in < 600-800ms.
+Gemini key rotation and its circuit breaker apply only to Gemini calls.
+External fallback requires AI_FAILOVER_ENABLED. Requests containing candidate
+data additionally require AI_FAILOVER_CANDIDATE_DATA. Provider health probes
+are explicit, synthetic requests independent of the inference policy.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import re
 import time
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from dotenv import load_dotenv
 import httpx
@@ -314,9 +306,13 @@ def _post_bedrock_converse_sync(
             resp = sync_client.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 200:
                 data = resp.json()
-                raw = data.get("output", {}).get("message", {}).get("content", [{}])[0].get("text", "")
+                blocks = data.get("output", {}).get("message", {}).get("content", [])
+                raw = "".join(block.get("text", "") for block in blocks)
+                if not raw.strip():
+                    last_error = "Empty Bedrock response"
+                    continue
                 return raw, candidate_model_id, None
-            last_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            last_error = f"HTTP {resp.status_code}"
             logger.warning("Bedrock converse (%s) returned %s", candidate_model_id, last_error)
         except Exception as bed_exc:
             last_error = str(bed_exc)[:160]
@@ -457,8 +453,8 @@ class GeminiCircuitBreaker:
             self.state = "OPEN"
             self.opened_at = now
             logger.warning(
-                "Gemini circuit breaker TRIPPED to OPEN (cooldown %.1fs). Primary will be bypassed. Error: %s",
-                self.cooldown_secs, str(exc)[:120],
+                "Gemini circuit breaker opened for %.1fs (%s)",
+                self.cooldown_secs, type(exc).__name__,
             )
 
 
@@ -548,116 +544,193 @@ class GenerateContentResponseCandidate:
 
 
 class GenerateContentResponse:
-    def __init__(self, text: str):
+    """Common response fields consumed by the legacy SDK callers."""
+    def __init__(self, text: str, provider: str, model_name: str, original: Any = None):
         self.text = text
+        self.provider = provider
+        self.model_name = model_name
+        self.model_tag = f"{provider}:{model_name}"
+        self.usage_metadata = getattr(original, "usage_metadata", None)
+        self.response_id = getattr(original, "response_id", None)
         self.candidates = [GenerateContentResponseCandidate(text)]
 
 
+def _field(value: Any, name: str) -> Any:
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
+def _content_blocks(value: Any) -> List[Dict[str, Any]]:
+    """Convert strings and GenAI Content/Part objects to Bedrock HTTP JSON."""
+    blocks = []
+
+    def append(part: Any) -> None:
+        if isinstance(part, (list, tuple)):
+            for item in part:
+                append(item)
+            return
+        if _field(part, "parts") is not None:
+            append(_field(part, "parts"))
+            return
+        blob = _field(part, "inline_data")
+        if blob is not None:
+            data = _field(blob, "data")
+            if _field(blob, "mime_type") != "application/pdf" or not isinstance(data, bytes) or not data:
+                raise ValueError("Expected a nonempty PDF document")
+            number = 1 + sum("document" in block for block in blocks)
+            blocks.append({"document": {
+                "format": "pdf", "name": f"Document {number}",
+                "source": {"bytes": base64.b64encode(data).decode("ascii")},
+            }})
+            return
+        text = part if isinstance(part, str) else _field(part, "text")
+        if isinstance(text, str):
+            if text.strip():
+                blocks.append({"text": text})
+        elif isinstance(part, dict) and "content" in part:
+            append(part["content"])
+        else:
+            raise ValueError("Unsupported content part")
+
+    append(value)
+    if not any("text" in block for block in blocks):
+        raise ValueError("Bedrock requires a text prompt alongside documents")
+    return blocks
+
+
+def _converse_body(contents: Any, config: Any) -> Tuple[Dict[str, Any], bool]:
+    temperature = _field(config, "temperature")
+    body = {
+        "messages": [{"role": "user", "content": _content_blocks(contents)}],
+        "inferenceConfig": {
+            "maxTokens": _field(config, "max_output_tokens") or 1024,
+            "temperature": 0.1 if temperature is None else float(temperature),
+        },
+    }
+    instruction = _field(config, "system_instruction")
+    system = _content_blocks(instruction) if instruction else []
+    if any("document" in block for block in system):
+        raise ValueError("Documents are only permitted in user messages")
+    schema = _field(config, "response_schema")
+    json_mode = bool(schema) or "json" in (_field(config, "response_mime_type") or "").lower()
+    if json_mode:
+        rule = "Return valid JSON only, without markdown or commentary."
+        if hasattr(schema, "model_json_schema"):
+            schema = schema.model_json_schema()
+        if isinstance(schema, dict):
+            rule += " Follow this schema: " + json.dumps(schema, separators=(",", ":"))
+        system.append({"text": rule})
+    if system:
+        body["system"] = system
+    return body, json_mode
+
+
+def _stream_bedrock(token: str, model_id: str, body: dict) -> Iterator[str]:
+    region = get_bedrock_region()
+    url = f"https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    buffer = EventStreamBuffer()
+    with BEDROCK_CLIENT.get_sync_client().stream(
+        "POST", url, headers=headers, json=body, timeout=httpx.Timeout(12, connect=2)
+    ) as response:
+        response.raise_for_status()
+        for chunk in response.iter_bytes():
+            buffer.add_data(chunk)
+            for event in buffer:
+                if event.headers.get(":message-type") in ("exception", "error"):
+                    raise ProviderUnavailableError("Bedrock stream returned an error")
+                data = json.loads(event.payload)
+                if event.headers.get(":event-type") == "messageStop":
+                    return
+                text = data.get("delta", {}).get("text")
+                if text:
+                    yield text
+    raise ProviderUnavailableError("Bedrock stream ended before messageStop")
+
+
 class BedrockModelsAdapter:
-    def __init__(self, key_manager: GeminiKeyManager, candidate_data: bool = False):
+    def __init__(self, key_manager: GeminiKeyManager, candidate_data: bool = False, key_index: Optional[int] = None):
         self._key_manager = key_manager
         self._candidate_data = candidate_data
+        self._key_index = key_index
 
-    def generate_content(
-        self,
-        model: Optional[str] = None,
-        contents: Any = None,
-        config: Any = None,
-        **kwargs: Any,
-    ) -> Any:
+    def _gemini_responses(self, stream: bool, model: Optional[str], contents: Any,
+                          config: Any, **kwargs: Any) -> Iterator[GenerateContentResponse]:
+        if self._candidate_data and not can_failover_candidate_data():
+            raise CandidateDataFailoverBlockedError("Candidate data provider fallback is disabled")
+        if not is_failover_enabled():
+            raise ProviderUnavailableError("AI provider fallback is disabled")
+        model = model or GEMINI_MODEL_LIVE
+        attempts = 1 if self._key_index is not None else max(1, self._key_manager.key_count)
+        emitted = False
+        for attempt in range(attempts):
+            if not GEMINI_CIRCUIT_BREAKER.can_attempt():
+                raise ProviderUnavailableError("Gemini circuit breaker is open")
+            try:
+                models = self._key_manager.get_client(index=self._key_index).models
+                request = dict(model=model, contents=contents, config=config, **kwargs)
+                if stream:
+                    responses = models.generate_content_stream(**request)
+                else:
+                    responses = [models.generate_content(**request)]
+                for response in responses:
+                    if not response.text:
+                        continue
+                    emitted = True
+                    if not stream:
+                        GEMINI_CIRCUIT_BREAKER.record_success()
+                    yield GenerateContentResponse(response.text, "gemini", model, response)
+                if not emitted:
+                    raise ProviderUnavailableError("Gemini returned no text")
+                if stream:
+                    GEMINI_CIRCUIT_BREAKER.record_success()
+                return
+            except Exception as exc:
+                GEMINI_CIRCUIT_BREAKER.record_failure(exc)
+                if emitted or attempt + 1 == attempts or not (
+                    is_fatal_auth_error(exc) or is_transient_failover_error(exc)
+                ):
+                    raise
+                self._key_manager.rotate_to_next_key(type(exc).__name__)
+
+    def generate_content(self, model: Optional[str] = None, contents: Any = None,
+                         config: Any = None, **kwargs: Any) -> GenerateContentResponse:
         token = get_bedrock_bearer_token()
         if token:
-            try:
-                region = get_bedrock_region()
+            body, json_mode = _converse_body(contents, config)
+            raw, used_model, _ = _post_bedrock_converse_sync(token, get_bedrock_region(), body, timeout=45.0)
+            if raw and used_model:
+                return GenerateContentResponse(clean_json_markdown(raw) if json_mode else raw, "bedrock", used_model)
+        return next(self._gemini_responses(False, model, contents, config, **kwargs))
 
-                def _extract_text(obj: Any) -> str:
-                    if obj is None:
-                        return ""
-                    if isinstance(obj, str):
-                        return obj
-                    if isinstance(obj, dict):
-                        return obj.get("text", "") or obj.get("content", "") or str(obj)
-                    if hasattr(obj, "text"):
-                        return str(obj.text or "")
-                    if hasattr(obj, "parts"):
-                        return "".join(_extract_text(p) for p in obj.parts)
-                    if isinstance(obj, list):
-                        return "\n".join(_extract_text(item) for item in obj)
-                    return str(obj)
-
-                user_prompt = _extract_text(contents)
-                system_text = ""
-                if config and hasattr(config, "system_instruction") and config.system_instruction:
-                    system_text = _extract_text(config.system_instruction)
-
-                json_mode = False
-                if config:
-                    resp_mime = getattr(config, "response_mime_type", "") or ""
-                    if "json" in resp_mime.lower() or getattr(config, "response_schema", None):
-                        json_mode = True
-
-                system_list = []
-                if system_text:
-                    system_list.append({"text": system_text})
-                if json_mode:
-                    system_list.append({
-                        "text": "CRITICAL: Return valid raw JSON only conforming strictly to the requested schema. Do not include markdown code fences or conversational preamble."
-                    })
-
-                max_tokens = getattr(config, "max_output_tokens", None) or 1024
-                temperature = getattr(config, "temperature", None)
-                if temperature is None:
-                    temperature = 0.1
-
-                body = {
-                    "messages": [{"role": "user", "content": [{"text": user_prompt or "ping"}]}],
-                    "inferenceConfig": {"maxTokens": max_tokens, "temperature": float(temperature)},
-                }
-                if system_list:
-                    body["system"] = system_list
-
-                raw, used_model, _err = _post_bedrock_converse_sync(token, region, body, timeout=45.0)
-                if raw is not None:
-                    cleaned = clean_json_markdown(raw) if json_mode else raw
-                    return GenerateContentResponse(cleaned)
-            except Exception as bed_exc:
-                logger.warning("Bedrock generate_content error: %s", bed_exc)
-
-        if self._candidate_data and not can_failover_candidate_data():
-            raise RuntimeError("Candidate data provider fallback is disabled")
-
-        # Fallback to real Gemini client
-        real_client = self._key_manager.get_client()
-        return real_client.models.generate_content(
-            model=model or os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite"),
-            contents=contents,
-            config=config,
-            **kwargs,
-        )
-
-    def generate_content_stream(self, *args, **kwargs):
-        real_client = self._key_manager.get_client()
-        return real_client.models.generate_content_stream(*args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        real_client = self._key_manager.get_client()
-        return getattr(real_client.models, name)
+    def generate_content_stream(self, model: Optional[str] = None, contents: Any = None,
+                                config: Any = None, **kwargs: Any) -> Iterator[GenerateContentResponse]:
+        token = get_bedrock_bearer_token()
+        if token:
+            body, _ = _converse_body(contents, config)
+            for model_id in get_bedrock_model_candidates():
+                emitted = False
+                try:
+                    for text in _stream_bedrock(token, model_id, body):
+                        emitted = True
+                        yield GenerateContentResponse(text, "bedrock", model_id)
+                    if emitted:
+                        return
+                except Exception as exc:
+                    # A new generation could contradict words already spoken.
+                    if emitted:
+                        raise
+                    logger.warning("Bedrock stream failed (%s, %s)", model_id, type(exc).__name__)
+        yield from self._gemini_responses(True, model, contents, config, **kwargs)
 
 
 class BedrockFirstGeminiAdapter:
-    def __init__(self, key_manager: GeminiKeyManager, candidate_data: bool = False):
-        self._key_manager = key_manager
-        self.models = BedrockModelsAdapter(key_manager, candidate_data)
-
-    def __getattr__(self, name: str) -> Any:
-        real_client = self._key_manager.get_client()
-        return getattr(real_client, name)
+    def __init__(self, key_manager: GeminiKeyManager, candidate_data: bool = False, key_index: Optional[int] = None):
+        self.models = BedrockModelsAdapter(key_manager, candidate_data, key_index)
 
 
 def get_gemini_client(key_index: Optional[int] = None, *, candidate_data: bool = False):
-    if get_bedrock_bearer_token():
-        return BedrockFirstGeminiAdapter(GEMINI_KEY_MANAGER, candidate_data)
-    return GEMINI_KEY_MANAGER.get_client(index=key_index)
+    """Keep the routing policy in effect even when Bedrock credentials are missing."""
+    return BedrockFirstGeminiAdapter(GEMINI_KEY_MANAGER, candidate_data, key_index)
 
 
 def rotate_gemini_key(reason: str = "") -> Tuple[Optional[str], Optional[str], int]:
@@ -746,7 +819,7 @@ async def stream_decision_with_ack_first(
         "provider": None,
         "region": None,
         "retries_429": 0,
-        "prompt_token_count": len(user_prompt.split()) + len(system_prompt.split()),
+        "prompt_token_count": len((user_prompt or "").split()) + len(system_prompt.split()),
         "thinking_enabled": False,
         "error": None,
     }
@@ -872,8 +945,7 @@ async def stream_decision_with_ack_first(
         return None, call_metrics
 
     # 2. Secondary: Google Gemini (3-Key Rotation)
-    call_metrics["provider"] = "google"
-    call_metrics["model_name"] = GEMINI_MODEL_LIVE
+    call_metrics.update(provider="gemini", model_name=GEMINI_MODEL_LIVE, region=None, ttft_ms=None)
     from google.genai import types
 
     cfg = types.GenerateContentConfig(
@@ -886,11 +958,12 @@ async def stream_decision_with_ack_first(
 
     total_keys = max(GEMINI_KEY_MANAGER.key_count, 1)
     for attempt in range(total_keys):
-        gemini_client = GEMINI_KEY_MANAGER.get_client()
+        if not GEMINI_CIRCUIT_BREAKER.can_attempt():
+            break
         _, key_name, _ = GEMINI_KEY_MANAGER.get_current_key()
         try:
+            gemini_client = GEMINI_KEY_MANAGER.get_client()
             loop = asyncio.get_running_loop()
-            t_gem = time.time()
             resp = await loop.run_in_executor(
                 None,
                 lambda: gemini_client.models.generate_content(
@@ -902,15 +975,18 @@ async def stream_decision_with_ack_first(
             raw = (getattr(resp, "text", "") or "").strip()
             tot = round((time.time() - t0) * 1000.0, 1)
             call_metrics["total_ms"] = tot
-            call_metrics["ttft_ms"] = round(tot * 0.65, 1)
+            # The synchronous fallback has no measured first-token timestamp.
             parsed_decision = json.loads(clean_json_markdown(raw))
+            GEMINI_CIRCUIT_BREAKER.record_success()
             if isinstance(parsed_decision, dict):
+                call_metrics["error"] = None
                 if on_ack_ready and "ack" in parsed_decision:
                     act = str(parsed_decision.get("action") or "follow_up").strip()
                     a_text = str(parsed_decision.get("ack") or "").strip()
                     on_ack_ready((act, a_text))
                 return parsed_decision, call_metrics
         except Exception as gem_exc:
+            GEMINI_CIRCUIT_BREAKER.record_failure(gem_exc)
             err_str = str(gem_exc)
             if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                 call_metrics["retries_429"] += 1
@@ -931,10 +1007,13 @@ async def stream_decision_with_ack_first(
             json_mode=True,
             max_tokens=max_output_tokens,
             timeout=12.0,
+            include_bedrock=False,
         )
+        call_metrics["provider"], _, call_metrics["model_name"] = model_used.partition(":")
         call_metrics["total_ms"] = round((time.time() - t0) * 1000.0, 1)
         parsed_decision = json.loads(clean_json_markdown(content))
         if isinstance(parsed_decision, dict):
+            call_metrics["error"] = None
             if on_ack_ready and "ack" in parsed_decision:
                 act = str(parsed_decision.get("action") or "follow_up").strip()
                 a_text = str(parsed_decision.get("ack") or "").strip()
@@ -957,6 +1036,8 @@ def call_backup_chat_sync(
     temperature: float = 0.2,
     max_tokens: int = 1024,
     timeout: float = 45.0,
+    *,
+    include_bedrock: bool = True,
 ) -> Tuple[str, str]:
     if not is_failover_enabled():
         raise ProviderUnavailableError("LLM failover to backup providers is disabled (AI_FAILOVER_ENABLED=false)")
@@ -977,7 +1058,7 @@ def call_backup_chat_sync(
             formatted_messages.insert(0, {"role": "system", "content": json_instruction})
 
     # 0. Try Amazon Bedrock (Highest priority, with Bedrock model fallback chain)
-    bedrock_token = get_bedrock_bearer_token()
+    bedrock_token = get_bedrock_bearer_token() if include_bedrock else None
     if bedrock_token:
         try:
             region = get_bedrock_region()
@@ -1171,7 +1252,9 @@ def check_all_llm_health() -> Dict[str, Any]:
     bedrock = check_bedrock_health()
     gemini = check_gemini_health()
 
-    any_ok = (bedrock.get("status") == "ok") or (gemini.get("status") == "ok")
+    candidate_ready = bedrock.get("status") == "ok" or (
+        gemini.get("status") == "ok" and can_failover_candidate_data() and GEMINI_CIRCUIT_BREAKER.can_attempt()
+    )
     active_providers = []
     if bedrock.get("status") == "ok":
         active_providers.append(f"Bedrock ({bedrock.get('model')}, {bedrock.get('latency_ms')}ms)")
@@ -1179,7 +1262,8 @@ def check_all_llm_health() -> Dict[str, Any]:
         active_providers.append(f"Gemini (active: {gemini.get('active_key')}, {gemini.get('latency_ms')}ms)")
 
     return {
-        "status": "ok" if any_ok else "unavailable",
+        "status": "ok" if candidate_ready else "unavailable",
+        "error": None if candidate_ready else "No verified AI provider is available for candidate interviews. Check Bedrock and retry.",
         "active_providers": active_providers,
         "providers": {
             "bedrock": bedrock,

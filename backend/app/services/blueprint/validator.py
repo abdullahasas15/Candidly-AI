@@ -811,75 +811,29 @@ def run_batched_blueprint_llm_review_sync(
     )
 
     from backend.app.services.question_generation.provider import get_gemini_client
-    from backend.app.services.llm_router import (
-        is_fatal_auth_error,
-        get_backup_api_key,
-        call_backup_chat_sync,
-        GEMINI_CIRCUIT_BREAKER,
-        GEMINI_KEY_MANAGER,
-        rotate_gemini_key,
-        ProviderAuthError,
-        is_failover_enabled,
-        BACKUP_MODEL_PLAN,
-    )
+    from backend.app.services.llm_router import call_backup_chat_sync, get_backup_api_key, is_failover_enabled
     from google.genai import types
 
     review_res = None
-    if GEMINI_CIRCUIT_BREAKER.can_attempt():
-        total_keys = max(GEMINI_KEY_MANAGER.key_count, 1)
-        for key_attempt in range(total_keys):
-            try:
-                client = get_gemini_client()
-            except Exception as exc:
-                if is_fatal_auth_error(exc):
-                    raise ProviderAuthError(f"Gemini API key is invalid or unauthorized: {exc}")
-                GEMINI_CIRCUIT_BREAKER.record_failure(str(exc))
-                break
+    try:
+        client = get_gemini_client()
+        resp = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction="You are an expert technical interviewer evaluating an interview blueprint for voice delivery. Output valid JSON.",
+                response_mime_type="application/json",
+                response_schema=BatchedBlueprintReviewResponse,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                http_options=types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1)),
+            ),
+        )
+        review_res = BatchedBlueprintReviewResponse.model_validate_json(resp.text)
+        review_res.review_provider = resp.provider
+        review_res.review_model = resp.model_name
+    except Exception as exc:
+        logger.warning("Batched review failed (%s)", type(exc).__name__)
 
-            if not client:
-                break
-
-            key_failed = False
-            for m in ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash"]:
-                try:
-                    resp = client.models.generate_content(
-                        model=m,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction="You are an expert technical interviewer evaluating an interview blueprint for voice delivery. Output valid JSON.",
-                            response_mime_type="application/json",
-                            response_schema=BatchedBlueprintReviewResponse,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            http_options=types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1)),
-                        ),
-                    )
-                    review_res = BatchedBlueprintReviewResponse.model_validate_json(resp.text)
-                    review_res.review_provider = "gemini"
-                    review_res.review_model = m
-                    GEMINI_CIRCUIT_BREAKER.record_success()
-                    break
-                except Exception as exc:
-                    err_str = str(exc)
-                    if is_fatal_auth_error(exc):
-                        logger.error("Fatal Gemini auth error on key: %s", err_str[:120])
-                        rotate_gemini_key(f"Fatal auth error: {err_str[:60]}")
-                        key_failed = True
-                        break
-                    if "RESOURCE_EXHAUSTED" in err_str or "429" in err_str or "UNAVAILABLE" in err_str or "503" in err_str:
-                        logger.warning("Gemini key hit rate limit / 503 during review (%s). Rotating key...", err_str[:80])
-                        rotate_gemini_key("Rate-limit/503 during review")
-                        key_failed = True
-                        break
-                    else:
-                        logger.warning("Gemini batched review on %s failed: %s", m, exc)
-                        break
-
-            if review_res:
-                break
-            if not key_failed:
-                break
-
-    # Failover to backup provider (OpenRouter / NVIDIA) if Gemini was rate limited / unavailable and failover is enabled
     if not review_res and is_failover_enabled() and get_backup_api_key():
         try:
             logger.info("Running batched blueprint review via backup provider (OpenRouter/NVIDIA)")
@@ -888,15 +842,14 @@ def run_batched_blueprint_llm_review_sync(
                 {"role": "system", "content": system_msg},
                 {"role": "user", "content": prompt},
             ]
-            content, b_model = call_backup_chat_sync(messages=messages, json_mode=True, timeout=timeout)
+            content, b_model = call_backup_chat_sync(messages=messages, json_mode=True, timeout=timeout, include_bedrock=False)
             cleaned = content.strip()
             if cleaned.startswith("```"):
                 cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
                 cleaned = re.sub(r"\s*```$", "", cleaned)
             raw_dict = json.loads(cleaned)
             review_res = BatchedBlueprintReviewResponse.model_validate(raw_dict)
-            review_res.review_provider = "backup"
-            review_res.review_model = b_model or BACKUP_MODEL_PLAN
+            review_res.review_provider, _, review_res.review_model = b_model.partition(":")
             logger.info("Backup provider batched review completed: %d issues identified", len(review_res.issues))
         except Exception as b_exc:
             logger.warning("Backup provider batched review failed: %s", b_exc)

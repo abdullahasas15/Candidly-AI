@@ -12,7 +12,7 @@ from backend.app.models import (
 )
 
 from .contracts import GeneratedInterviewPlan, QuestionGenerationSnapshot
-from .provider import MODEL_NAME, build_interviewer_brief, generate_questions
+from .provider import build_interviewer_brief, generate_questions
 from .snapshot import build_snapshot
 from .validator import validate_plan
 
@@ -39,7 +39,7 @@ async def generate_for_application(
         application_id=application.id,
         job_id=application.job_id,
         status="running",
-        model_name=MODEL_NAME,
+        model_name="pending",
         prompt_template_version="v1",
         input_snapshot_hash=snapshot.input_snapshot_hash,
         resume_version_used=snapshot.candidate.resume_sha256,
@@ -55,6 +55,7 @@ async def generate_for_application(
     await db.flush()
     try:
         result = await generate_questions(snapshot, application.resume.file_data)
+        run.model_name = result.plan.generation_metadata.model
         errors = validate_plan(result.plan, snapshot)
         if errors:
             raise ValueError("; ".join(errors))
@@ -111,7 +112,7 @@ async def generate_for_application(
                 status="scheduled",
                 total_questions_planned=len(result.plan.questions),
                 duration_planned_mins=application.job.interview_duration_mins,
-                gemini_model_used=MODEL_NAME,
+                gemini_model_used=run.model_name,
                 system_prompt_snapshot=brief,
                 interviewer_brief=brief,
             )
@@ -120,7 +121,7 @@ async def generate_for_application(
         else:
             session.total_questions_planned = len(result.plan.questions)
             session.duration_planned_mins = application.job.interview_duration_mins
-            session.gemini_model_used = MODEL_NAME
+            session.gemini_model_used = run.model_name
             session.system_prompt_snapshot = brief
             session.interviewer_brief = brief
             await db.flush()

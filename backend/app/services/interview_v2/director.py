@@ -468,7 +468,7 @@ def verify_director_model() -> bool:
     token = get_bedrock_bearer_token()
     if not token:
         logger.warning(
-            "AWS_BEARER_TOKEN_BEDROCK is not set; Director will route via fallback Gemini provider."
+            "Director cannot use Bedrock without AWS_BEARER_TOKEN_BEDROCK. Candidate failover policy applies."
         )
         DIRECTOR_MODEL_AVAILABLE = False
         return False
@@ -657,7 +657,7 @@ async def generate_director_decision(
                 context,
             )
             try:
-                repaired_json, _ = await stream_decision_with_ack_first(
+                repaired_json, repair_metrics = await stream_decision_with_ack_first(
                     system_prompt=repair_sys,
                     user_prompt=repair_user,
                     max_output_tokens=INTERVIEW_DIRECTOR_MAX_TOKENS,
@@ -666,6 +666,8 @@ async def generate_director_decision(
                 )
                 if repaired_json and isinstance(repaired_json, dict):
                     candidate_decision = DirectorDecision.model_validate(repaired_json)
+                    metrics["model_name"] = repair_metrics.get("model_name", chosen_model)
+                    metrics["provider"] = repair_metrics.get("provider", "bedrock")
             except Exception as r_err:
                 logger.warning("Director schema repair call failed: %s", r_err)
                 metrics["fallback_reason"] = "schema_validation_error"
@@ -691,7 +693,7 @@ async def generate_director_decision(
             metrics["repair_attempted"] = True
             repair_sys, repair_user = build_repair_prompt(errors, json.dumps(candidate_decision.to_dict()), context)
             try:
-                repaired_json, _ = await stream_decision_with_ack_first(
+                repaired_json, repair_metrics = await stream_decision_with_ack_first(
                     system_prompt=repair_sys,
                     user_prompt=repair_user,
                     max_output_tokens=INTERVIEW_DIRECTOR_MAX_TOKENS,
@@ -702,6 +704,8 @@ async def generate_director_decision(
                     repaired_decision = DirectorDecision.model_validate(repaired_json)
                     is_valid2, errors2 = validate_director_decision(repaired_decision, context)
                     if is_valid2:
+                        metrics["model_name"] = repair_metrics.get("model_name", chosen_model)
+                        metrics["provider"] = repair_metrics.get("provider", "bedrock")
                         metrics["validation_passed"] = True
                         metrics["fallback_reason"] = None
                         metrics["total_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)

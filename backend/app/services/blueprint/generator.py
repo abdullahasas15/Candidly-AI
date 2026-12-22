@@ -1,4 +1,4 @@
-"""Generator for Job Interview Blueprints using Gemini AI structured output."""
+"""Job blueprint generation and routed section drafting."""
 
 import asyncio
 import json
@@ -1132,16 +1132,7 @@ def _generate_single_skill_sync(
     job_description: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Synchronously generate and validate a single skill section with caching and router failover."""
-    from backend.app.services.llm_router import (
-        is_fatal_auth_error,
-        extract_retry_after,
-        get_backup_api_key,
-        call_backup_chat_sync,
-        GEMINI_CIRCUIT_BREAKER,
-        GEMINI_KEY_MANAGER,
-        rotate_gemini_key,
-        ProviderAuthError,
-    )
+    from backend.app.services.llm_router import get_backup_api_key, call_backup_chat_sync
 
     s_name = skill_info.get("skill_name") or skill_info.get("name") or "Skill"
 
@@ -1170,67 +1161,28 @@ def _generate_single_skill_sync(
     model_used: Optional[str] = None
     client = None
 
-    # Circuit breaker check: Only attempt Gemini if CLOSED or HALF-OPEN
-    if GEMINI_CIRCUIT_BREAKER.can_attempt():
-        total_keys = max(GEMINI_KEY_MANAGER.key_count, 1)
-        for key_attempt in range(total_keys):
-            try:
-                client = get_gemini_client()
-            except Exception as exc:
-                client = None
-                last_exc = exc
-                if is_fatal_auth_error(exc):
-                    raise ProviderAuthError(f"Fatal Gemini authentication error: {exc}")
-                GEMINI_CIRCUIT_BREAKER.record_failure(str(exc))
-                break
-
-            if not client:
-                break
-
-            key_failed = False
-            for model_name in target_models:
-                try:
-                    t0 = time.perf_counter()
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=SKILL_SECTION_SYSTEM_PROMPT,
-                            response_mime_type="application/json",
-                            response_schema=SkillSectionContent,
-                            max_output_tokens=2048,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            http_options=types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1)),
-                        ),
-                    )
-                    dur = (time.perf_counter() - t0) * 1000.0
-                    raw_output = response.text
-                    model_used = model_name
-                    GEMINI_CIRCUIT_BREAKER.record_success()
-                    logger.info("Generated raw section for '%s' using %s in %.1fms", s_name, model_name, dur)
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    err_str = str(exc)
-                    if is_fatal_auth_error(exc):
-                        logger.error("Fatal Gemini authentication error on key: %s", err_str[:120])
-                        rotate_gemini_key(f"Fatal auth error: {err_str[:60]}")
-                        key_failed = True
-                        break
-                    if "RESOURCE_EXHAUSTED" in err_str or "429" in err_str or "UNAVAILABLE" in err_str or "503" in err_str:
-                        logger.warning("Gemini key hit rate limit/unavailable on skill '%s' (%s). Rotating key...", s_name, err_str[:80])
-                        rotate_gemini_key(f"Rate-limit / 503 on skill {s_name}")
-                        key_failed = True
-                        break
-                    logger.warning("Gemini error on %s for '%s': %s", model_name, s_name, err_str[:120])
-                    break
-
-            if raw_output:
-                break
-            if not key_failed:
-                break
-    else:
-        logger.info("Gemini circuit breaker is OPEN, routing '%s' directly to backup provider", s_name)
+    try:
+        client = get_gemini_client()
+        t0 = time.perf_counter()
+        response = client.models.generate_content(
+            model=target_models[0],
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SKILL_SECTION_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_schema=SkillSectionContent,
+                max_output_tokens=2048,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                http_options=types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1)),
+            ),
+        )
+        dur = (time.perf_counter() - t0) * 1000.0
+        raw_output = response.text
+        model_used = response.model_tag
+        logger.info("Generated section for '%s' using %s in %.1fms", s_name, model_used, dur)
+    except Exception as exc:
+        last_exc = exc
+        logger.warning("Section generation failed for '%s' (%s)", s_name, type(exc).__name__)
 
     # Secondary provider fallback (OpenRouter / NVIDIA)
     if not raw_output and get_backup_api_key():
@@ -1240,7 +1192,7 @@ def _generate_single_skill_sync(
                 {"role": "system", "content": SKILL_SECTION_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ]
-            raw_output, bk_model = call_backup_chat_sync(messages=messages, json_mode=True, timeout=60.0)
+            raw_output, bk_model = call_backup_chat_sync(messages=messages, json_mode=True, timeout=60.0, include_bedrock=False)
             model_used = bk_model
             logger.info("Generated raw section for '%s' using backup provider (%s)", s_name, bk_model)
         except Exception as bk_exc:
@@ -1284,15 +1236,12 @@ def _generate_single_skill_sync(
             original_draft=draft_payload,
             validation_errors=validation_errors,
         )
-        used_backup = bool(
-            model_used
-            and ("openrouter" in model_used.lower() or "nvidia" in model_used.lower() or "backup" in model_used.lower())
-        )
+        used_backup = (model_used or "").startswith(("openrouter:", "nvidia:"))
 
         if not used_backup and client is not None:
             try:
                 repaired_response = client.models.generate_content(
-                    model=model_used or target_models[0],
+                    model=target_models[0],
                     contents=repair_prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=SKILL_SECTION_SYSTEM_PROMPT,
@@ -1303,9 +1252,9 @@ def _generate_single_skill_sync(
                         http_options=types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1)),
                     ),
                 )
-                return repaired_response.text, model_used
+                return repaired_response.text, repaired_response.model_tag
             except Exception as repair_exc:
-                logger.warning("Gemini repair pass failed for '%s': %s", s_name, repair_exc)
+                logger.warning("Section repair pass failed for '%s': %s", s_name, repair_exc)
 
         if get_backup_api_key():
             try:
@@ -1317,6 +1266,7 @@ def _generate_single_skill_sync(
                     messages=rep_messages,
                     json_mode=True,
                     timeout=60.0,
+                    include_bedrock=False,
                 )
                 return repaired_raw, repair_model
             except Exception as backup_repair_exc:
@@ -1483,7 +1433,7 @@ def _suggest_skills_sync(
                 {"role": "system", "content": SUGGEST_SKILLS_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ]
-            content, _ = call_backup_chat_sync(messages=messages, json_mode=True, timeout=45.0)
+            content, _ = call_backup_chat_sync(messages=messages, json_mode=True, timeout=45.0, include_bedrock=False)
             resp_obj = SuggestedSkillsResponse.model_validate_json(content)
 
     if not resp_obj or not resp_obj.skills:

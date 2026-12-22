@@ -46,6 +46,8 @@ class FollowupDecision(BaseModel):
     spoken_reply: str = ""
     reasoning: str = ""
     llm_ttft_ms: Optional[float] = None
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
     is_fast_path: bool = False
     is_injection: bool = False
 
@@ -405,7 +407,7 @@ async def stream_turn_decision(
     turn_index: int = 0,
     on_sentence: Optional[Callable[[str], Awaitable[None]]] = None,
 ) -> FollowupDecision:
-    """Single streaming Gemini call per candidate turn.
+    """Stream a single Bedrock-first decision per candidate turn.
 
     First line of model output is a control token:
       ADVANCE | FOLLOWUP | REPEAT | CLARIFY | REDIRECT
@@ -534,7 +536,7 @@ async def stream_turn_decision(
 
     from google.genai import types
 
-    client = get_gemini_client()
+    client = get_gemini_client(candidate_data=True)
     t_start = time.perf_counter()
     ttft_ms: Optional[float] = None
     control_token: str = "ADVANCE"
@@ -572,11 +574,13 @@ async def stream_turn_decision(
             except StopIteration:
                 return None, True
 
+        provider_used = model_used = None
         iterator = iter(stream)
         while True:
             chunk, done = await asyncio.to_thread(_next_chunk, iterator)
             if done:
                 break
+            provider_used, model_used = chunk.provider, chunk.model_name
             chunk_text = getattr(chunk, "text", "") or ""
             if not chunk_text:
                 continue
@@ -646,7 +650,8 @@ async def stream_turn_decision(
             control_token=control_token,
             follow_up_question=spoken_reply if control_token in {"FOLLOWUP", "CLARIFY", "REDIRECT"} else "",
             spoken_reply=spoken_reply,
-            reasoning=f"Streamed {control_token} via {LIVE_MODEL_NAME}",
+            reasoning=f"Streamed {control_token} via {provider_used}/{model_used}",
+            provider=provider_used, model_name=model_used,
             llm_ttft_ms=ttft_ms,
         )
     except Exception as exc:
@@ -756,7 +761,7 @@ async def answer_candidate_closing_question(
         f"<candidate_turn>{candidate_question}</candidate_turn>"
     )
     try:
-        client = get_gemini_client()
+        client = get_gemini_client(candidate_data=True)
         resp = await asyncio.to_thread(
             client.models.generate_content,
             model=LIVE_MODEL_NAME,
@@ -997,19 +1002,15 @@ async def stream_section_turn_decision(
     free_probe_text: Optional[str] = None
     coverage_updates: list[dict[str, Any]] = []
     tokens: dict[str, int] = {}
-    provider_used = "gemini"
-    model_used = LIVE_MODEL_NAME
+    provider_used = model_used = None
     degraded = False
-
-    from backend.app.services.llm_router import GEMINI_KEY_MANAGER, rotate_gemini_key
 
     for attempt in range(2):
         t_call_start = time.perf_counter()
         try:
             t_client_0 = time.perf_counter()
-            client = get_gemini_client()
+            client = get_gemini_client(candidate_data=True)
             client_creation_ms = (time.perf_counter() - t_client_0) * 1000.0
-            _, key_name, key_idx = GEMINI_KEY_MANAGER.get_current_key()
 
             budget = thinking_budget if thinking_budget is not None else int(os.getenv("GEMINI_THINKING_BUDGET", "0"))
             output_limit = 300 + (budget if budget > 0 else 0)
@@ -1032,6 +1033,7 @@ async def stream_section_turn_decision(
                 contents=structured_prompt,
                 config=types.GenerateContentConfig(**cfg_kwargs),
             )
+            provider_used, model_used = resp.provider, resp.model_name
             req_t1 = time.perf_counter()
             req_to_fb_ms = (req_t1 - req_t0) * 1000.0
             total_call_ms = (time.perf_counter() - t_call_start) * 1000.0
@@ -1043,13 +1045,13 @@ async def stream_section_turn_decision(
                 tokens["completion"] = getattr(meta, "candidates_token_count", 0) or 0
 
             logger.info(
-                "Decision call metric: client_creation_ms=%.1f, key_index=%d, key_name=%s, retries=%d, req_to_first_byte_ms=%.1f, total_ms=%.1f, input_tokens=%d, thinking_tokens=%d, completion_tokens=%d",
-                client_creation_ms, key_idx, key_name, attempt, req_to_fb_ms, total_call_ms, tokens.get("prompt", 0), tokens.get("thinking", 0), tokens.get("completion", 0)
+                "Decision call metric: client_creation_ms=%.1f, provider=%s, model=%s, retries=%d, req_to_first_byte_ms=%.1f, total_ms=%.1f, input_tokens=%d, thinking_tokens=%d, completion_tokens=%d",
+                client_creation_ms, provider_used, model_used, attempt, req_to_fb_ms, total_call_ms, tokens.get("prompt", 0), tokens.get("thinking", 0), tokens.get("completion", 0)
             )
 
             resp_text = (resp.text or "").strip()
             if not resp_text or resp_text == "{}":
-                raise ValueError("Empty or invalid response received from Gemini live decision call")
+                raise ValueError("Empty or invalid response received from Live decision call")
 
             json_str = resp_text
             if "```" in json_str:
@@ -1086,15 +1088,14 @@ async def stream_section_turn_decision(
             break  # Success!
 
         except Exception as exc:
-            logger.warning("Gemini live decision attempt %d/2 failed: %s", attempt + 1, exc)
-            rotate_gemini_key(f"Live decision call failed on attempt {attempt + 1}: {exc}")
+            logger.warning("Live decision attempt %d/2 failed: %s", attempt + 1, exc)
             if attempt == 0:
                 await asyncio.sleep(0.3)
                 continue
 
             # ATTEMPT 2 FAILED: STRICT FAILURE SAFETY (R3.4c Item 4)
             # JSON parse failure, timeout, 429, or empty result must NEVER become ENOUGH or advance!
-            logger.warning("Gemini live decision exhausted retries; activating strict failure safety (never advance).")
+            logger.warning("Live decision exhausted retries; activating strict failure safety (never advance).")
             degraded = True
             provider_used = "failure_safety"
             model_used = "degraded"
@@ -1207,11 +1208,6 @@ async def update_section_expectation_coverage_async(
             res = await db.execute(stmt)
             coverages = res.scalars().all()
             if not coverages:
-                return
-
-            from backend.app.services.llm_router import GEMINI_CIRCUIT_BREAKER
-            if GEMINI_CIRCUIT_BREAKER.state == "OPEN":
-                logger.debug("Skipping async coverage update because Gemini circuit breaker is OPEN")
                 return
 
             lower_answer = cleaned.lower()

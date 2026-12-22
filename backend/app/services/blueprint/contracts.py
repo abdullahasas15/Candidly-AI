@@ -179,7 +179,7 @@ class BatchedBlueprintReviewResponse(BaseModel):
     is_approved: bool = True
     summary: str = "Blueprint review passed"
     issues: List[LLMReviewItem] = Field(default_factory=list)
-    review_provider: Optional[str] = "gemini"
+    review_provider: Optional[str] = None
     review_model: Optional[str] = None
 
     @model_validator(mode="before")

@@ -87,6 +87,7 @@ async def write_interview_script_plan(
     raw_output: Optional[Dict[str, Any]] = None
 
     # 2. Invoke LLM or mock
+    requested_model = metrics["model_name"]
     if llm_fn:
         try:
             res = llm_fn(system_prompt=system_prompt, user_prompt=user_prompt)
@@ -105,7 +106,7 @@ async def write_interview_script_plan(
                 user_prompt=user_prompt,
                 max_output_tokens=4096, request_timeout=60.0,
                 temperature=0.3,
-                model_id=metrics["model_name"],
+                model_id=requested_model,
             )
             raw_output = parsed_json
             metrics.update({
@@ -144,14 +145,17 @@ async def write_interview_script_plan(
                 logger.warning("Mock repair failed: %s", r_err)
         else:
             try:
-                repaired_json, _ = await director.stream_decision_with_ack_first(
+                repaired_json, repair_metrics = await director.stream_decision_with_ack_first(
                     system_prompt=system_prompt,
                     user_prompt=repair_user,
                     max_output_tokens=4096, request_timeout=60.0,
                     temperature=0.2,
-                    model_id=metrics["model_name"],
+                    model_id=requested_model,
                 )
                 repaired_output = repaired_json
+                if repaired_output:
+                    metrics["model_name"] = repair_metrics.get("model_name", requested_model)
+                    metrics["provider"] = repair_metrics.get("provider", "bedrock")
             except Exception as r_err:
                 logger.warning("LLM repair failed: %s", r_err)
 

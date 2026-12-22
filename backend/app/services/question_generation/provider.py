@@ -1,10 +1,9 @@
 import asyncio
-import io
 import os
 from dotenv import load_dotenv
 from datetime import datetime, timezone
 import logging
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +24,11 @@ FOLLOWUP_MODEL_NAME = LIVE_MODEL_NAME
 FALLBACK_MODELS = [MODEL_NAME, "gemini-3.5-flash-lite", "gemini-3.5-flash"]
 MAX_ATTEMPTS = len(FALLBACK_MODELS)
 
-def get_gemini_client():
-    """Return active Gemini Client via llm_router with automatic 3-key rotation."""
+
+def get_gemini_client(*, candidate_data: bool = False):
+    """Use the Bedrock-first router for legacy SDK callers."""
     from backend.app.services.llm_router import get_gemini_client as _router_get_client
-    return _router_get_client()
+    return _router_get_client(candidate_data=candidate_data)
 
 
 def reset_gemini_client():
@@ -37,7 +37,7 @@ def reset_gemini_client():
 
 
 def warm_gemini_client(model: Optional[str] = None) -> bool:
-    """Warm up Gemini client connection and endpoint before live sessions."""
+    """Warm up the routed provider before live sessions."""
     try:
         c = get_gemini_client()
         target_model = model or os.getenv("GEMINI_MODEL_LIVE", LIVE_MODEL_NAME)
@@ -47,85 +47,28 @@ def warm_gemini_client(model: Optional[str] = None) -> bool:
         )
         return True
     except Exception as e:
-        logger.debug(f"Gemini client warm-up skipped/failed: {e}")
+        logger.debug(f"Provider warm-up skipped/failed: {e}")
         return False
 
 
 def check_ai_provider_health() -> dict[str, Any]:
-    """Test actual connectivity to Gemini models with a tiny test prompt."""
-    import time
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    key_var = "GEMINI_API_KEY" if os.getenv("GEMINI_API_KEY") else ("GOOGLE_API_KEY" if os.getenv("GOOGLE_API_KEY") else "NONE")
-    configured = {
-        "plan": os.getenv("GEMINI_MODEL_PLAN", MODEL_NAME),
-        "live": os.getenv("GEMINI_MODEL_LIVE", LIVE_MODEL_NAME),
-        "judge": os.getenv("GEMINI_MODEL_JUDGE", JUDGE_MODEL_NAME),
-    }
-    if not api_key:
-        return {
-            "status": "unavailable",
-            "configured_key": False,
-            "key_source": key_var,
-            "models": configured,
-            "error": "No GEMINI_API_KEY or GOOGLE_API_KEY found in environment or .env",
-            "latency_ms": None,
-        }
-    t0 = time.perf_counter()
-    try:
-        client = get_gemini_client()
-        test_model = configured["plan"]
-        _ = client.models.generate_content(
-            model=test_model,
-            contents="ping",
-        )
-        latency = round((time.perf_counter() - t0) * 1000.0, 1)
-        return {
-            "status": "ok",
-            "configured_key": True,
-            "key_source": key_var,
-            "models": configured,
-            "latency_ms": latency,
-            "error": None,
-        }
-    except Exception as exc:
-        latency = round((time.perf_counter() - t0) * 1000.0, 1)
-        return {
-            "status": "unavailable",
-            "configured_key": True,
-            "key_source": key_var,
-            "models": configured,
-            "latency_ms": latency,
-            "error": str(exc),
-        }
+    """Probe the primary provider explicitly without mislabeling a fallback."""
+    from backend.app.services.llm_router import check_bedrock_health
+    return check_bedrock_health()
 
 
 def validate_configured_models() -> dict[str, Any]:
-    """Validate GEMINI_MODEL_PLAN, GEMINI_MODEL_LIVE, and GEMINI_MODEL_JUDGE at startup."""
-    configured = {
-        "GEMINI_MODEL_PLAN": os.getenv("GEMINI_MODEL_PLAN", MODEL_NAME),
-        "GEMINI_MODEL_LIVE": os.getenv("GEMINI_MODEL_LIVE", LIVE_MODEL_NAME),
-        "GEMINI_MODEL_JUDGE": os.getenv("GEMINI_MODEL_JUDGE", JUDGE_MODEL_NAME),
-    }
+    """Report local routing configuration. Live probes belong to Check AI."""
+    from backend.app.services.llm_router import get_bedrock_bearer_token, get_bedrock_model_candidates
+    models = get_bedrock_model_candidates()
+    configured = {"modelId": models[0], "BEDROCK_FALLBACK_MODELS": models[1:]}
     if os.getenv("GEMINI_MOCK", "").lower() in {"1", "true", "yes"}:
-        return {"status": "mock", "configured": configured, "available": list(configured.values())}
-    try:
-        client = get_gemini_client()
-        available_names = set()
-        for m in client.models.list():
-            name = getattr(m, "name", "") or ""
-            available_names.add(name)
-            if name.startswith("models/"):
-                available_names.add(name.removeprefix("models/"))
-        missing = [
-            f"{k}={v}" for k, v in configured.items() if v not in available_names
-        ]
-        return {
-            "status": "ok" if not missing else "warning",
-            "configured": configured,
-            "missing": missing,
-        }
-    except Exception as exc:
-        return {"status": "error", "configured": configured, "error": str(exc)}
+        return {"status": "mock", "configured": configured}
+    return {
+        "status": "configured" if get_bedrock_bearer_token() else "unconfigured",
+        "provider": "bedrock",
+        "configured": configured,
+    }
 
 
 def build_interviewer_brief(
@@ -275,7 +218,7 @@ def _mock_plan(snapshot: QuestionGenerationSnapshot) -> GeneratedInterviewPlan:
             index += 1
     return GeneratedInterviewPlan(
         generation_metadata=GenerationMetadata(
-            model=MODEL_NAME,
+            model="mock",
             generated_at=datetime.now(timezone.utc).isoformat(),
             input_snapshot_hash=snapshot.input_snapshot_hash or "",
         ),
@@ -293,7 +236,7 @@ def _generate_sync(
 
     from google.genai import types
 
-    client = get_gemini_client()
+    client = get_gemini_client(candidate_data=True)
     contents: list[Any] = []
     if resume_bytes and resume_bytes.startswith(b"%PDF"):
         contents.append(
@@ -311,6 +254,7 @@ def _generate_sync(
         ),
     )
     plan = GeneratedInterviewPlan.model_validate_json(response.text)
+    plan.generation_metadata.model = response.model_tag
     usage = getattr(response, "usage_metadata", None)
     token_usage = {}
     if usage:
@@ -328,49 +272,13 @@ def _generate_sync(
 async def generate_questions(
     snapshot: QuestionGenerationSnapshot, resume_bytes: bytes
 ) -> ProviderResult:
-    last_error = None
-    for attempt in range(MAX_ATTEMPTS):
-        target_model = FALLBACK_MODELS[min(attempt, len(FALLBACK_MODELS) - 1)]
+    for attempt, target_model in enumerate(FALLBACK_MODELS):
         try:
-            result = await asyncio.to_thread(
-                _generate_sync, snapshot, resume_bytes, target_model
-            )
+            result = await asyncio.to_thread(_generate_sync, snapshot, resume_bytes, target_model)
             result.retry_count = attempt
             return result
         except Exception as exc:
-            last_error = exc
-            if _is_transient_provider_error(exc):
-                if attempt < MAX_ATTEMPTS - 1:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
-                # All live model tiers hit transient 503/429 capacity spikes; use deterministic fallback plan
-                logger.warning(
-                    "Gemini capacity/rate limit reached (%s); using deterministic role-tailored question plan.",
-                    last_error,
-                )
-                return ProviderResult(
-                    plan=_mock_plan(snapshot),
-                    request_id="fallback-after-503",
-                    retry_count=attempt + 1,
-                )
-            else:
-                logger.warning(
-                    "Gemini API returned error (%s); falling back to deterministic role-tailored question plan so candidate is not blocked.",
-                    last_error,
-                )
-                return ProviderResult(
-                    plan=_mock_plan(snapshot),
-                    request_id="fallback-after-provider-error",
-                    retry_count=attempt + 1,
-                )
-    logger.warning(
-        "Gemini question generation could not complete after %d attempts (%s); using deterministic fallback plan.",
-        MAX_ATTEMPTS,
-        last_error,
-    )
-    return ProviderResult(
-        plan=_mock_plan(snapshot),
-        request_id="fallback-after-retries",
-        retry_count=MAX_ATTEMPTS,
-    )
-
+            # Keep the application retryable. Never substitute test questions.
+            if not _is_transient_provider_error(exc) or attempt + 1 == MAX_ATTEMPTS:
+                raise
+            await asyncio.sleep(1.5 * (attempt + 1))

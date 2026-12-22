@@ -149,7 +149,7 @@ def generate_fallback_pcm(duration_s: float = 0.4, sample_rate: int = 24000) -> 
 
 
 def verify_gemini_live_model() -> bool:
-    """Verify GEMINI_MODEL_LIVE resolves at startup with loud ERROR log if unreachable (Requirement 10)."""
+    """Verify the configured live route with a synthetic prompt."""
     model_name = os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite")
     if os.getenv("GEMINI_MOCK") in ("1", "true", "True") or os.getenv("PYTEST_CURRENT_TEST"):
         return True
@@ -160,19 +160,10 @@ def verify_gemini_live_model() -> bool:
             model=model_name,
             contents="ping",
         )
-        logger.info("Verified GEMINI_MODEL_LIVE '%s' resolution successfully at startup", model_name)
+        logger.info("Verified live route %s", resp.model_tag)
         return True
     except Exception as e:
-        logger.error(
-            "\n"
-            "================================================================================\n"
-            "CRITICAL: GEMINI_MODEL_LIVE '%s' resolution failed!\n"
-            "Error: %s\n"
-            "Please check GEMINI_API_KEY / GOOGLE_API_KEY environment variable.\n"
-            "================================================================================",
-            model_name,
-            e,
-        )
+        logger.error("Live provider check failed (%s)", type(e).__name__)
         return False
 
 
@@ -1673,7 +1664,6 @@ class SessionRunner:
     async def _call_decision_llm(self, effect: RequestDecision) -> None:
         """Call LLM via router to evaluate candidate answer and return decision JSON."""
         start_time = time.perf_counter()
-        model_name = os.getenv("GEMINI_MODEL_LIVE", "gemini-3.5-flash-lite")
         decision_dict: Optional[Dict[str, Any]] = None
         metrics: Dict[str, Any] = {}
         ack_emitted = False
@@ -2291,8 +2281,8 @@ class SessionRunner:
                 turn_id=f"turn_{self.state.turn_counter}",
                 action=decision_dict.get("action", "unknown"),
                 decision_json=decision_dict,
-                provider=metrics.get("provider", "bedrock"),
-                model=metrics.get("model_name", model_name),
+                provider=metrics.get("provider") or ("custom" if self.llm_fn else "local"),
+                model=metrics.get("model_name") or "none",
                 latency_ms=latency_ms,
                 degraded=self.last_decision_used_fallback,
             )

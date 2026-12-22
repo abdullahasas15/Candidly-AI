@@ -1,7 +1,7 @@
 """Candidate Personalization Service (Checkpoint R3.2).
 
 Performs one structured background call per application using:
-- The candidate's resume (PDF via Gemini Files API if available, or extracted text/structured data)
+- The candidate's resume (extracted text or structured data)
 - The approved job blueprint skills and core expectations
 - Any resume discrepancy flags detected during screening
 
@@ -13,7 +13,7 @@ Produces:
 Guarantees:
 - Idempotent by input_hash (SHA-256 of blueprint version + resume content + discrepancy flags)
 - Non-blocking: failures store status="failed" and continue so interview runs on blueprint alone
-- Candidate data failover policy enforced (TokenHarbor only if AI_FAILOVER_CANDIDATE_DATA=true)
+- Candidate data failover policy enforced (external providers only if AI_FAILOVER_CANDIDATE_DATA=true)
 - Voice writing rules: natural spoken flow, <= 35 words, 1 question mark, no technique naming
 """
 
@@ -41,11 +41,7 @@ from backend.app.services.llm_router import (
     get_backup_api_key,
     can_failover_candidate_data,
     call_backup_chat_sync,
-    GEMINI_CIRCUIT_BREAKER,
-    GEMINI_KEY_MANAGER,
-    rotate_gemini_key,
-    is_fatal_auth_error,
-    extract_retry_after,
+    get_gemini_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -259,62 +255,39 @@ async def generate_candidate_personalization(
     output: Optional[CandidatePersonalizationOutput] = None
     raw_response: Optional[Dict[str, Any]] = None
 
-    # Try Gemini Primary
-    if GEMINI_CIRCUIT_BREAKER.can_attempt():
-        try:
-            from backend.app.services.llm_router import get_gemini_client
-            from google.genai import types
+    try:
+        from google.genai import types
 
-            def _sanitize_schema(value):
-                if isinstance(value, dict):
-                    return {
-                        k: _sanitize_schema(v)
-                        for k, v in value.items()
-                        if k not in {"additionalProperties", "title"}
-                    }
-                if isinstance(value, list):
-                    return [_sanitize_schema(v) for v in value]
-                return value
+        def _sanitize_schema(value):
+            if isinstance(value, dict):
+                return {
+                    k: _sanitize_schema(v)
+                    for k, v in value.items()
+                    if k not in {"additionalProperties", "title"}
+                }
+            if isinstance(value, list):
+                return [_sanitize_schema(v) for v in value]
+            return value
 
-            sanitized_schema = _sanitize_schema(CandidatePersonalizationOutput.model_json_schema())
+        sanitized_schema = _sanitize_schema(CandidatePersonalizationOutput.model_json_schema())
 
-            total_keys = max(GEMINI_KEY_MANAGER.key_count, 1)
-            for key_attempt in range(total_keys):
-                try:
-                    client = get_gemini_client(candidate_data=True)
-                    resp = await asyncio.to_thread(
-                        client.models.generate_content,
-                        model=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash-lite"),
-                        contents=user_prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=PERSONALIZATION_SYSTEM_PROMPT,
-                            response_mime_type="application/json",
-                            response_schema=sanitized_schema,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        ),
-                    )
-                    output = CandidatePersonalizationOutput.model_validate_json(resp.text)
-                    raw_response = output.model_dump()
-                    GEMINI_CIRCUIT_BREAKER.record_success()
-                    logger.info("Successfully generated personalization via Gemini for application %s", app.id)
-                    break
-                except Exception as exc:
-                    err_str = str(exc)
-                    if is_fatal_auth_error(exc):
-                        logger.error("Fatal Gemini auth error during personalization: %s", err_str[:120])
-                        rotate_gemini_key(f"Fatal auth error: {err_str[:60]}")
-                        continue
-                    if "RESOURCE_EXHAUSTED" in err_str or "429" in err_str or "UNAVAILABLE" in err_str or "503" in err_str:
-                        logger.warning("Gemini key hit rate limit / 503 during personalization (%s). Rotating key...", err_str[:80])
-                        rotate_gemini_key("Rate-limit/503 during personalization")
-                        continue
-                    else:
-                        retry_after = extract_retry_after(exc)
-                        GEMINI_CIRCUIT_BREAKER.record_failure(str(exc), retry_after)
-                        logger.warning("Gemini personalization failed for application %s: %s", app.id, exc)
-                        break
-        except Exception as outer_exc:
-            logger.warning("Outer Gemini setup failed: %s", outer_exc)
+        client = get_gemini_client(candidate_data=True)
+        resp = await asyncio.to_thread(
+            client.models.generate_content,
+            model=os.getenv("GEMINI_MODEL_PLAN", "gemini-3.5-flash-lite"),
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=PERSONALIZATION_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_schema=sanitized_schema,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            ),
+        )
+        output = CandidatePersonalizationOutput.model_validate_json(resp.text)
+        raw_response = output.model_dump()
+        logger.info("Generated personalization using %s for application %s", resp.model_tag, app.id)
+    except Exception as exc:
+        logger.warning("Personalization failed for application %s (%s)", app.id, type(exc).__name__)
 
     # Secondary Provider Fallback (OpenRouter -> NVIDIA) - ONLY if candidate data failover is enabled
     if not output and get_backup_api_key():
@@ -326,7 +299,7 @@ async def generate_candidate_personalization(
                     {"role": "user", "content": user_prompt},
                 ]
                 content, bk_model = await asyncio.to_thread(
-                    call_backup_chat_sync, messages=messages, json_mode=True, timeout=30.0
+                    call_backup_chat_sync, messages=messages, json_mode=True, timeout=30.0, include_bedrock=False
                 )
                 cleaned = content.strip()
                 if cleaned.startswith("```"):

@@ -516,3 +516,25 @@ async def test_bedrock_transport_warmup_has_no_payload_and_tolerates_timeout(mon
     await llm_router.warm_bedrock_transport()
     client.head.assert_awaited_once_with("https://bedrock-runtime.ap-southeast-2.amazonaws.com/", timeout=10.0)
     client.post.assert_not_called()
+
+
+def test_selector_repair_uses_configured_bedrock_target_and_records_actual_model(monkeypatch):
+    from backend.app.services.interview_v2 import director
+
+    models = []
+
+    async def route(**kwargs):
+        models.append(kwargs["model_id"])
+        if len(models) == 1:
+            return {"decision": "invalid"}, {"provider": "gemini", "model_name": "gemini-test"}
+        return (
+            {"decision": "ADVANCE", "planned_question_id": "q2", "reason_code": "planned_next"},
+            {"provider": "bedrock", "model_name": "actual:0"},
+        )
+
+    monkeypatch.setenv("INTERVIEW_DIRECTOR_MODEL", "configured:0")
+    monkeypatch.setattr(director, "stream_decision_with_ack_first", route)
+    out, metrics = asyncio.run(select_next_interview_action(_inp(followups_remaining=0)))
+    assert models == ["configured:0", "configured:0"]
+    assert out.decision == "ADVANCE" and not metrics["fallback_used"]
+    assert (metrics["provider"], metrics["model_name"]) == ("bedrock", "actual:0")

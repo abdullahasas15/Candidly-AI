@@ -310,10 +310,10 @@ def _mock_judge_output(
     )
 
 
-def _call_judge_sync(prompt: str, model_name: str, temperature: float = 0.1) -> tuple[JudgeLLMOutput, dict[str, Any]]:
+def _call_judge_sync(prompt: str, model_name: str, temperature: float = 0.1) -> tuple[JudgeLLMOutput, dict[str, Any], str]:
     from google.genai import types
 
-    client = get_gemini_client()
+    client = get_gemini_client(candidate_data=True)
     response = client.models.generate_content(
         model=model_name,
         contents=prompt,
@@ -332,7 +332,7 @@ def _call_judge_sync(prompt: str, model_name: str, temperature: float = 0.1) -> 
             v = getattr(usage, k, None)
             if v is not None:
                 token_usage[k] = v
-    return parsed, token_usage
+    return parsed, token_usage, response.model_tag
 
 
 def _build_judge_prompt(
@@ -495,12 +495,13 @@ async def evaluate_interview_session(
     token_usage: dict[str, Any] = {}
 
     if is_mock or not candidate_turns_by_id:
+        judge_model = "mock" if is_mock else "no_evidence"
         judge_out = _mock_judge_output(skills_spec, turns)
     else:
         # A live judge failure must NOT silently complete with fabricated mock scores.
         # Raise so the pending evaluation placeholder stays retryable (startup sweeper
         # and the recruiter re-evaluate endpoint both re-run it).
-        judge_out, token_usage = await asyncio.to_thread(
+        judge_out, token_usage, judge_model = await asyncio.to_thread(
             _call_judge_sync, prompt, JUDGE_MODEL_NAME, 0.1
         )
 
@@ -574,9 +575,10 @@ async def evaluate_interview_session(
     if not is_mock and candidate_turns_by_id and is_borderline_score(overall_score):
         try:
             second_pass_triggered = True
-            judge_out_2, usage_2 = await asyncio.to_thread(
+            judge_out_2, usage_2, second_model = await asyncio.to_thread(
                 _call_judge_sync, prompt, JUDGE_MODEL_NAME, 0.2
             )
+            token_usage["second_pass"] = {"model": second_model, "usage": usage_2}
             per_skill_2, overall_2, _ = _verify_and_score_pass(judge_out_2)
             if overall_2 is not None and overall_score is not None:
                 overall_score = round(float(median([overall_score, overall_2])), 2)
@@ -621,7 +623,7 @@ async def evaluate_interview_session(
         strengths=judge_out.strengths or [],
         concerns=judge_out.concerns or [],
         candidate_summary=redact_candidate_summary(judge_out.candidate_summary),
-        model_name=JUDGE_MODEL_NAME,
+        model_name=judge_model,
         prompt_version="v1",
         token_usage_json=token_usage,
         raw_response_json=judge_out.model_dump(),
